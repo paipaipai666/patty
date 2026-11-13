@@ -18,6 +18,7 @@ mod program_status;
 mod program_state;
 mod omp_navigation;
 mod omp_navigation_state;
+mod session_history;
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -397,6 +398,8 @@ pub fn run() {
             get_fonts,
             hook_server_status,
             agent_state_snapshot,
+            session_history::session_history_snapshot,
+            session_history::session_history_turn,
             omp_navigation::omp_navigation_snapshot,
             omp_navigation::omp_navigation_status,
             omp_navigation::omp_navigation_catalog_page,

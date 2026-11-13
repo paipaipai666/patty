@@ -156,6 +156,22 @@
 .empty { padding: 8px 12px 12px; color: var(--text-secondary); }
 .empty p { margin: 4px 0 8px; }
 .empty button { border: 1px solid var(--border-medium); }
+.reader {
+  max-height: 320px;
+  overflow: auto;
+  padding: 8px 12px;
+  scrollbar-width: thin;
+}
+.detailState { padding: 10px 12px; color: var(--text-secondary); }
+.message { padding: 6px 0; border-bottom: 1px solid var(--border-subtle); }
+.message:last-child { border-bottom: none; }
+.message[data-role='user'] .role { color: var(--accent); }
+.role { margin-bottom: 2px; color: var(--text-secondary); font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+.messageText { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 18px; }
+.toolLine { display: flex; gap: 6px; padding: 4px 0; color: var(--text-secondary); font-size: 10px; }
+.toolLine span { flex: 0 0 auto; text-transform: uppercase; }
+.toolLine code { overflow-wrap: anywhere; font: inherit; }
+.systemLine { margin: 4px 0; padding: 3px 0; color: var(--text-secondary); font-size: 10px; text-align: center; }
 .srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @keyframes reveal {
   from { opacity: 0; transform: translateX(3px); }

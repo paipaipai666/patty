@@ -58,6 +58,14 @@ impl AgentRegistry {
         })
     }
 
+    pub fn conversation(&self, pane_id: &str) -> Option<(&str, &str)> {
+        let lease = self.panes.get(pane_id)?;
+        if lease.status.is_none() {
+            return None;
+        }
+        Some((&lease.source, lease.conversation_id.as_deref()?))
+    }
+
     #[cfg(test)]
     pub fn current_actor(&self, pane_id: &str) -> Option<ProcessKey> {
         self.panes.get(pane_id).map(|lease| lease.actor)

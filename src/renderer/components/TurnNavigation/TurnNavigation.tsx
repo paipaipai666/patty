@@ -4,7 +4,9 @@ import { ArrowDown16Regular, ArrowUp16Regular, ArrowUndo16Regular, Dismiss16Regu
 import { focusActiveTerminal } from '../../commands/useApplicationKeyboard'
 import { isComposingKey } from '../../commands/shortcuts'
 import { navigationAnchor, useOmpNavigationStore } from '../../store/ompNavigationStore'
+import { useSessionStore } from '../../store/sessionStore'
 import { getFocusedSessionId, useWorkspaceStore } from '../../store/workspaceStore'
+import { SessionHistoryNavigation } from './SessionHistoryNavigation'
 import styles from './TurnNavigation.module.css'
 
 const ROW_HEIGHT = 12
@@ -12,7 +14,7 @@ const MAX_HEIGHT = 276
 const LINE_LENGTHS = [48, 34, 22, 15, 10]
 const timeFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
-export function TurnNavigation({ open, onOpenChange, blocked }: { open: boolean; onOpenChange: (open: boolean) => void; blocked: boolean }) {
+function OmpTurnNavigation({ open, onOpenChange, blocked }: { open: boolean; onOpenChange: (open: boolean) => void; blocked: boolean }) {
   const sessionId = useWorkspaceStore(() => getFocusedSessionId())
   const state = useOmpNavigationStore(store => sessionId ? store.byPane[sessionId] : undefined)
   const rail = useRef<HTMLElement>(null)
@@ -250,4 +252,11 @@ export function TurnNavigation({ open, onOpenChange, blocked }: { open: boolean;
       </section>
     </div>, document.body)}
   </nav>
+}
+
+export function TurnNavigation(props: { open: boolean; onOpenChange: (open: boolean) => void; blocked: boolean }) {
+  const sessionId = useWorkspaceStore(() => getFocusedSessionId())
+  const aiType = useSessionStore(state => sessionId ? state.sessions.find(session => session.id === sessionId)?.aiType : null)
+  if (aiType === 'claude' || aiType === 'codex') return <SessionHistoryNavigation {...props} />
+  return <OmpTurnNavigation {...props} />
 }

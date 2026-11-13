@@ -11,6 +11,7 @@ import { parseWindowMaterial, type WindowMaterialRequest } from '../shared/windo
 import { parseDesktopActivation, type AttentionNotice } from '../shared/desktopNotifications'
 import { parseCommandSnapshot } from '../shared/commandTypes'
 import { parseProgramBatch, type ProgramBatch } from '../shared/programTypes'
+import type { SessionHistorySnapshot, SessionHistoryTurnDetail } from '../shared/sessionHistoryTypes'
 
 const appWindow = getCurrentWindow()
 
@@ -157,6 +158,10 @@ export const terminalAPI = {
     return snapshot
   },
   hookServerStatus: () => invoke<{ available: boolean }>('hook_server_status'),
+  sessionHistorySnapshot: (paneId: string) =>
+    invoke<SessionHistorySnapshot>('session_history_snapshot', { paneId }),
+  sessionHistoryTurn: (paneId: string, entryId: string) =>
+    invoke<SessionHistoryTurnDetail>('session_history_turn', { paneId, entryId }),
 
 
   windowMinimize: () => void appWindow.minimize(),

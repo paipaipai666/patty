@@ -67,6 +67,14 @@ pub(crate) fn agent_update(pane_id: &str) -> Option<crate::hook_state::AgentUpda
     REGISTRY.lock().unwrap().current_update(pane_id)
 }
 
+pub(crate) fn current_conversation(pane_id: &str) -> Option<(String, String)> {
+    REGISTRY
+        .lock()
+        .unwrap()
+        .conversation(pane_id)
+        .map(|(source, conversation)| (source.to_string(), conversation.to_string()))
+}
+
 pub(crate) fn current_omp_binding(
     pane_id: &str,
     origin: &HookOrigin,
