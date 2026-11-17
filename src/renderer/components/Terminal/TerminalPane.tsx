@@ -1,4 +1,4 @@
-import { useEffect, useRef, useCallback, useState, type RefObject } from 'react'
+import { useEffect, useRef, useCallback, useState } from 'react'
 import { Terminal, type ITerminalOptions } from '@xterm/xterm'
 import { invoke } from '@tauri-apps/api/core'
 import { FitAddon } from '@xterm/addon-fit'
@@ -36,6 +36,7 @@ import type { PtyResult } from '../../api'
 import { markTerminalOpen } from '../../utils/shellReadiness'
 import { createPtyResizeQueue } from './ptyResizeQueue'
 import { terminalOutputScheduler } from './outputScheduler'
+import { startWebglAtlasGuard } from './webglAtlasGuard'
 
 interface TerminalPaneProps {
   session: TerminalSession
@@ -73,32 +74,6 @@ function webglUsable(): boolean {
   return webglSupported
 }
 
-
-const ATLAS_PAGE_SOFT_LIMIT = 12
-const ATLAS_CHECK_INTERVAL_MS = 2000
-
-
-interface WebglAtlasInternals {
-  _renderer?: { _charAtlas?: { _pages?: unknown[] } }
-}
-
-                                                                              
-type IntervalHandle = ReturnType<typeof setInterval>
-
-function startAtlasGuard(addonRef: RefObject<WebglAddon | null>): IntervalHandle {
-  return setInterval(() => {
-    const atlas = (addonRef.current as unknown as WebglAtlasInternals | null)?._renderer?._charAtlas
-    const pageCount = atlas?._pages?.length ?? 0
-    if (pageCount >= ATLAS_PAGE_SOFT_LIMIT) {
-      try {
-        addonRef.current?.clearTextureAtlas()
-      } catch {
-
-      }
-    }
-  }, ATLAS_CHECK_INTERVAL_MS)
-}
-
 export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
   const visibleRef = useRef(visible)
   visibleRef.current = visible
@@ -114,7 +89,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
   const contextLossTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const ptyCreatedRef = useRef(false)
 
-  const atlasClearTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const atlasGuardRef = useRef<(() => void) | null>(null)
   const ptyRetryCountRef = useRef(0)
   const PTY_MAX_RETRIES = 5
 
@@ -558,7 +533,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
     if (perfEnabled) perfMeasure('terminal:webgl-init', 'terminal:webgl-init')
 
     if (webglAddon) {
-      atlasClearTimerRef.current = startAtlasGuard(webglAddonRef)
+      atlasGuardRef.current = startWebglAtlasGuard(webglAddon, () => term.refresh(0, term.rows - 1))
     }
 
 
@@ -600,6 +575,8 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       contextLossTimerRef.current = setTimeout(() => {
         contextLossTimerRef.current = null
         webglPermanentlyLost = true
+        atlasGuardRef.current?.()
+        atlasGuardRef.current = null
         try { webglAddonRef.current?.dispose() } catch {                        }
         webglAddonRef.current = null
         try {
@@ -623,8 +600,8 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
         const wgl = new WebglAddon()
         term.loadAddon(wgl)
         webglAddonRef.current = wgl
-        clearInterval(atlasClearTimerRef.current ?? undefined)
-        atlasClearTimerRef.current = startAtlasGuard(webglAddonRef)
+        atlasGuardRef.current?.()
+        atlasGuardRef.current = startWebglAtlasGuard(wgl, () => term.refresh(0, term.rows - 1))
       } catch {
 
       }
@@ -789,10 +766,8 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
         clearTimeout(retryTimerRef.current)
         retryTimerRef.current = null
       }
-      if (atlasClearTimerRef.current) {
-        clearInterval(atlasClearTimerRef.current)
-        atlasClearTimerRef.current = null
-      }
+      atlasGuardRef.current?.()
+      atlasGuardRef.current = null
       if (contextLossTimerRef.current) {
         clearTimeout(contextLossTimerRef.current)
         contextLossTimerRef.current = null
@@ -832,7 +807,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
             const wgl = new WebglAddon()
             term.loadAddon(wgl)
             webglAddonRef.current = wgl
-            atlasClearTimerRef.current = startAtlasGuard(webglAddonRef)
+            atlasGuardRef.current = startWebglAtlasGuard(wgl, () => term.refresh(0, term.rows - 1))
           } else {
             const fallback = new CanvasAddon()
             term.loadAddon(fallback)
@@ -844,10 +819,8 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       }
     } else {
 
-      if (atlasClearTimerRef.current) {
-        clearInterval(atlasClearTimerRef.current)
-        atlasClearTimerRef.current = null
-      }
+      atlasGuardRef.current?.()
+      atlasGuardRef.current = null
       if (webglAddonRef.current) {
         try { webglAddonRef.current.dispose() } catch {                        }
         webglAddonRef.current = null
