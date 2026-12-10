@@ -128,3 +128,45 @@ describe('PromptDialog', () => {
     expect(onSubmit).toHaveBeenCalledWith('')
   })
 })
+
+it('keeps SSH input and opt-in state when the backdrop is clicked and resets both for the next prompt', () => {
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  const onCancel = vi.fn()
+  const onSubmit = vi.fn()
+  const options = {
+    title: 'SSH Password',
+    secret: true,
+    dismissOnOutside: false,
+    confirmationLabel: 'Remember password on this device',
+    resetKey: {},
+    onCancel,
+    onSubmit,
+  }
+
+  try {
+    act(() => root.render(<PromptDialog show options={options} />))
+    const field = container.querySelector<HTMLInputElement>('input[type=password]')!
+    act(() => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      setValue.call(field, 'test password')
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+      container.querySelector<HTMLInputElement>('input[type=checkbox]')!.click()
+      container.firstElementChild!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+    })
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(field.value).toBe('test password')
+    act(() => container.querySelector<HTMLButtonElement>('button[type=submit]')!.click())
+    expect(onSubmit).toHaveBeenCalledWith('test password', true)
+
+    act(() => root.render(<PromptDialog show options={{ ...options, resetKey: {} }} />))
+    expect(field.value).toBe('')
+    expect(container.querySelector<HTMLInputElement>('input[type=checkbox]')!.checked).toBe(false)
+    act(() => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+  }
+})

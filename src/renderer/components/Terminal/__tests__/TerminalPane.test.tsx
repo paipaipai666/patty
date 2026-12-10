@@ -27,6 +27,7 @@ vi.mock('@xterm/xterm', () => {
     attachCustomKeyEventHandler(callback: (event: KeyboardEvent) => boolean) { terminalInput.key = callback; return { dispose() {} } }
     registerOscHandler() { return { dispose() {} } }
     fit() {}
+    focus() {}
     write(data: string) {
       if (this._disposed) throw new Error('write to disposed terminal')
       this.writes.push(data)
@@ -85,6 +86,8 @@ import type { LocalPtyMessage } from '../../../api'
 
 
 let lastOnExit: (() => void) | undefined
+let sshExit: ((code: number) => void) | undefined
+const listening = () => ({ ready: Promise.resolve(), unsubscribe: vi.fn() })
 const localReady = vi.fn().mockResolvedValue({ success: true, pid: 1234 })
 const disconnect = vi.fn()
 
@@ -93,6 +96,12 @@ const terminalAPI = {
   openLocalSession: vi.fn((_options, receive: (message: LocalPtyMessage) => void) => {
     lastOnExit = () => receive({ kind: 'exit', code: 0 })
     return { ready: localReady(), acknowledge: vi.fn(), dispose: disconnect }
+  }),
+  createSshSession: vi.fn().mockResolvedValue({ success: true, pid: 1234 }),
+  onData: vi.fn(listening),
+  onExit: vi.fn((_id: string, callback: (code: number) => void) => {
+    sshExit = callback
+    return listening()
   }),
   kill: vi.fn(),
   resize: vi.fn()
@@ -109,6 +118,7 @@ beforeEach(() => {
     disconnect() {}
   }
   lastOnExit = undefined
+  sshExit = undefined
   for (const fn of [...Object.values(terminalAPI), localReady, disconnect]) {
     fn.mockClear()
   }
@@ -120,12 +130,12 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-function render() {
+function render(paneSession = session) {
   const container = document.createElement('div')
   document.body.appendChild(container)
   const root = createRoot(container)
   act(() => {
-    root.render(<TerminalPane session={session} visible={true} />)
+    root.render(<TerminalPane session={paneSession} visible={true} />)
   })
   return { container, root }
 }
@@ -260,6 +270,43 @@ describe('TerminalPane WebGL context loss (M1)', () => {
     addSpy.mockRestore()
 
     expect(events.some((e) => /contextlost/i.test(e))).toBe(true)
+    act(() => root.unmount())
+  })
+})
+
+describe('SSH terminal reconnection', () => {
+  const remote = { ...session, ssh: { host: 'example.test' } }
+
+  it('backs off on repeated transport loss, drops input during reconnect, and offers a manual retry', async () => {
+    const { root, container } = render(remote)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(terminalAPI.createSshSession).toHaveBeenCalledTimes(1)
+    for (const [index, delay] of [1000, 2000, 4000].entries()) {
+      act(() => sshExit?.(-1))
+      act(() => terminalInput.deliver('offline command'))
+      expect(terminalAPI.write).not.toHaveBeenCalled()
+      await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1) })
+      expect(terminalAPI.createSshSession).toHaveBeenCalledTimes(index + 1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      expect(terminalAPI.createSshSession).toHaveBeenCalledTimes(index + 2)
+    }
+    act(() => sshExit?.(-1))
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(terminalAPI.createSshSession).toHaveBeenCalledTimes(4)
+    const reconnect = Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'Reconnect SSH')
+    expect(reconnect).toBeTruthy()
+    await act(async () => { reconnect?.click() })
+    expect(terminalAPI.createSshSession).toHaveBeenCalledTimes(5)
+    act(() => root.unmount())
+  })
+
+  it('offers a manual reconnect after the remote shell exits', async () => {
+    const { root, container } = render(remote)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    act(() => sshExit?.(0))
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(terminalAPI.createSshSession).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('Reconnect SSH')
     act(() => root.unmount())
   })
 })

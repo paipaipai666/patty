@@ -445,9 +445,12 @@ export default function App() {
             ? {
                 title: sshAuthQueue[0].info.prompt,
                 secret: true,
+                dismissOnOutside: false,
+                resetKey: sshAuthQueue[0],
+                confirmationLabel: sshAuthQueue[0].info.kind === 'password' ? 'Remember password on this device' : undefined,
                 okLabel: 'Connect',
-                onSubmit: (value) => {
-                  window.terminalAPI.sshAuthRespond(sshAuthQueue[0].id, value)
+                onSubmit: (value, remember) => {
+                  window.terminalAPI.sshAuthRespond(sshAuthQueue[0].id, value, Boolean(remember))
                   setSshAuthQueue((q) => q.slice(1))
                 },
                 onCancel: () => {
@@ -465,6 +468,7 @@ export default function App() {
             ? {
                 title: 'Unknown host key',
                 body: `${sshHostkeyQueue[0].info.keyType} key fingerprint ${sshHostkeyQueue[0].info.fingerprint} for ${sshHostkeyQueue[0].info.host}:${sshHostkeyQueue[0].info.port}. Trust and continue connecting?`,
+                dismissOnOutside: false,
                 okLabel: 'Trust & Connect',
                 hideInput: true,
                 onSubmit: () => {

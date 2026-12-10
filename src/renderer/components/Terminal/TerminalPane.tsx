@@ -46,6 +46,10 @@ interface TerminalPaneProps {
   onUsed?: (id: string) => void
 }
 
+const SSH_TRANSPORT_LOST = -1
+const SSH_RECONNECT_DELAYS = [1000, 2000, 4000]
+const SSH_STABLE_CONNECTION_MS = 30000
+
 const perfEnabled = (window as any).terminalAPI?.perfEnabled === true
 
 
@@ -272,6 +276,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
   const firstDataReceivedRef = useRef(false)
 
   const [hasData, setHasData] = useState(false)
+  const [reconnectSsh, setReconnectSsh] = useState<(() => void) | null>(null)
   const renderCountRef = useRef(0)
   const updatePid = useSessionStore((s) => s.updatePid)
   const updateCwd = useSessionStore((s) => s.updateCwd)
@@ -632,7 +637,9 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
     }
 
 
+    let sshWasConnected = false
     term.onData((data) => {
+      if (sshWasConnected && !ptyCreatedRef.current) return
       window.terminalAPI.write(session.id, data)
     })
 
@@ -640,7 +647,14 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
     ptyRetryCountRef.current = 0
 
     let effectDisposed = false
+    let sshRetries = 0
+    const offerSshReconnect = () => setReconnectSsh(() => () => {
+      sshRetries = 0
+      startPty()
+      term.focus()
+    })
     const startPty = () => {
+      setReconnectSsh(null)
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current)
         retryTimerRef.current = null
@@ -657,6 +671,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       const live = useSessionStore.getState().sessions?.find((s) => s.id === session.id) ?? sessionRef.current
       const createdSize = { cols: term.cols, rows: term.rows }
       let started = false
+      let sshConnectedAt = 0
       const pending: (() => void)[] = []
       const deliver = (action: () => void) => {
         if (!current()) return
@@ -690,6 +705,25 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
           term.write('\x1b[90m[Auto-restart limit reached]\x1b[0m\r\n')
         }
       }
+      const finishSsh = (exitCode: number) => {
+        ptyCreatedRef.current = false
+        ptyResizeRef.current?.reset(null)
+        setHasData(true)
+        if (exitCode !== SSH_TRANSPORT_LOST) {
+          term.write(`\r\n\x1b[90m[SSH session ended (exit code ${exitCode})]\x1b[0m\r\n`)
+          offerSshReconnect()
+          return
+        }
+        if (Date.now() - sshConnectedAt >= SSH_STABLE_CONNECTION_MS) sshRetries = 0
+        const delay = SSH_RECONNECT_DELAYS[sshRetries++]
+        if (delay === undefined) {
+          term.write('\r\n\x1b[90m[SSH connection lost. Auto-reconnect limit reached.]\x1b[0m\r\n')
+          offerSshReconnect()
+          return
+        }
+        term.write(`\r\n\x1b[90m[SSH connection lost. Reconnecting in ${delay / 1000}s…]\x1b[0m\r\n`)
+        retryTimerRef.current = setTimeout(startPty, delay)
+      }
       const ready = (result: PtyResult) => {
         if (!current()) return
         if (perfEnabled) perfMeasure('terminal:create-session-ipc', 'terminal:create-session-ipc-start')
@@ -700,11 +734,16 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
           ptyResizeRef.current?.request({ cols: term.cols, rows: term.rows })
           ptyCreatedRef.current = true
           ptyRetryCountRef.current = 0
+          if (live.ssh) {
+            sshConnectedAt = Date.now()
+            sshWasConnected = true
+          }
         }
         started = true
         for (const action of pending.splice(0)) action()
         if (!result.success || !result.pid) {
           const message = result.error ?? 'unknown error'
+          if (live.ssh) offerSshReconnect()
           toast(`Failed to start terminal: ${message}`)
           term.write(`\r\n\x1b[31m[Connection failed: ${message}]\x1b[0m\r\n`)
           setHasData(true)
@@ -717,7 +756,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
           const parsed = probe?.receive(data)
           deliver(() => writeLive(data, parsed))
         })
-        const exitSub = window.terminalAPI.onExit(session.id, () => deliver(finish))
+        const exitSub = window.terminalAPI.onExit(session.id, (exitCode) => deliver(() => finishSsh(exitCode)))
         cleanupDataRef.current = dataSub.unsubscribe
         cleanupExitRef.current = exitSub.unsubscribe
         void Promise.all([dataSub.ready, exitSub.ready]).then(async () => {
@@ -909,6 +948,9 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       style={{ opacity: opacity < 1 ? opacity : 1 }}
     >
       {!hasData && visible && <div className={styles.bootShimmer} aria-hidden="true" />}
+      {visible && reconnectSsh && (
+        <button type="button" className={styles.reconnectSsh} onClick={reconnectSsh}>Reconnect SSH</button>
+      )}
       <IipOverlay
         items={iipItems.map((item) => {
           void iipScrollTick

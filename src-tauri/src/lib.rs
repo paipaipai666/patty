@@ -5,6 +5,7 @@ pub mod metrics;
 pub mod pty;
 pub mod ssh;
 pub mod sshconn;
+mod ssh_passwords;
 pub mod store;
 mod conpty;
 mod hook_identity;
@@ -149,8 +150,8 @@ fn kill_pty(id: &str) -> Value {
 }
 
 #[tauri::command]
-fn ssh_auth_respond(id: &str, secret: Option<String>) {
-    sshconn::auth_respond(id, secret)
+fn ssh_auth_respond(id: &str, secret: Option<String>, remember: Option<bool>) {
+    sshconn::auth_respond(id, secret, remember.unwrap_or(false))
 }
 
 #[tauri::command]

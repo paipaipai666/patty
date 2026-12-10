@@ -91,3 +91,22 @@
   pointer-events: none;
   background: var(--bg-terminal);
 }
+
+.reconnectSsh {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  z-index: 5;
+  padding: 6px 12px;
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-sm);
+  background: var(--bg-context-menu);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.reconnectSsh:hover {
+  border-color: var(--accent);
+}

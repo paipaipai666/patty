@@ -188,8 +188,8 @@ export const terminalAPI = {
     invoke<{ success: boolean; profiles: SshProfileDraft[] }>('ssh_config_import'),
 
 
-  sshAuthRespond: (id: string, secret: string | null) => {
-    void invoke('ssh_auth_respond', { id, secret })
+  sshAuthRespond: (id: string, secret: string | null, remember = false) => {
+    void invoke('ssh_auth_respond', { id, secret, remember })
   },
   sshHostkeyRespond: (id: string, trust: boolean) => {
     void invoke('ssh_hostkey_respond', { id, trust })

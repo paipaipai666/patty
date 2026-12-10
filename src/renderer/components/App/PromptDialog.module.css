@@ -20,6 +20,7 @@
 }
 
 .overlayExit {
+  pointer-events: none;
   animation: fadeOut 120ms var(--ease-out) forwards;
 }
 
@@ -105,6 +106,22 @@
 .input:focus {
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.confirmation {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.confirmation input {
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 .buttons {

@@ -8,14 +8,16 @@ use russh::{ChannelMsg, ChannelWriteHalf, MethodKind};
 use serde_json::{json, Value};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::net::Shutdown;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
-use crate::ssh::SshTarget;
+use crate::{ssh::SshTarget, ssh_passwords};
 
 pub struct SshSession {
     writer: ChannelWriteHalf<Msg>,
@@ -53,6 +55,11 @@ impl PendingInput {
 
 const PENDING_INPUT_CAP: usize = 512 * 1024;
 
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(1);
+const CONNECTION_ATTEMPTS: u32 = 3;
+const TRANSPORT_LOST: i64 = -1;
+
 const EOF_GRACE: Duration = Duration::from_secs(2);
 
 static PENDING_INPUT: LazyLock<Mutex<HashMap<String, PendingInput>>> =
@@ -63,7 +70,12 @@ static SESSIONS: LazyLock<RwLock<HashMap<String, Arc<SshSession>>>> =
 
 static PENDING_HOSTKEY: LazyLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static PENDING_AUTH: LazyLock<Mutex<HashMap<String, oneshot::Sender<Option<String>>>>> =
+struct AuthAnswer {
+    secret: String,
+    remember: bool,
+}
+
+static PENDING_AUTH: LazyLock<Mutex<HashMap<String, oneshot::Sender<Option<AuthAnswer>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 
@@ -97,11 +109,20 @@ fn emit(app: &Option<AppHandle>, event: &str, payload: impl serde::Serialize + C
 
 
 
+#[derive(Clone)]
+enum HostKeyCheck {
+    Pending,
+    AwaitingApproval,
+    Verified(String),
+    Rejected,
+}
+
 pub struct PattyHandler {
     id: String,
     app: Option<AppHandle>,
     host: String,
     port: u16,
+    host_key: watch::Sender<HostKeyCheck>,
 }
 
 
@@ -141,7 +162,12 @@ impl client::Handler for PattyHandler {
                     continue;
                 }
                 match keys::known_hosts::check_known_hosts_path(&self.host, self.port, key, &path) {
-                    Ok(true) => return Ok(true),
+                    Ok(true) => {
+                        self.host_key.send_replace(HostKeyCheck::Verified(
+                            key.fingerprint(keys::HashAlg::Sha256).to_string(),
+                        ));
+                        return Ok(true);
+                    }
                     Err(keys::Error::KeyChanged { line }) => {
                         emit(
                             &self.app,
@@ -150,6 +176,7 @@ impl client::Handler for PattyHandler {
                                 "\r\n*** HOST KEY CHANGED (known_hosts line {line}) — connection refused, possible MITM ***\r\n"
                             ),
                         );
+                        self.host_key.send_replace(HostKeyCheck::Rejected);
                         return Ok(false);
                     }
                     _ => {}
@@ -160,13 +187,15 @@ impl client::Handler for PattyHandler {
 
         let (tx, rx) = oneshot::channel::<bool>();
         PENDING_HOSTKEY.lock().unwrap().insert(self.id.clone(), tx);
+        self.host_key.send_replace(HostKeyCheck::AwaitingApproval);
+        let fingerprint = key.fingerprint(keys::HashAlg::Sha256).to_string();
         emit(
             &self.app,
             "ssh:hostkey",
             json!([self.id, {
                 "host": self.host,
                 "port": self.port,
-                "fingerprint": key.fingerprint(keys::HashAlg::Sha256).to_string(),
+                "fingerprint": fingerprint,
                 "keyType": key.algorithm().to_string(),
             }]),
         );
@@ -187,6 +216,11 @@ impl client::Handler for PattyHandler {
                 }
             }
         }
+        self.host_key.send_replace(if trust {
+            HostKeyCheck::Verified(fingerprint)
+        } else {
+            HostKeyCheck::Rejected
+        });
         Ok(trust)
     }
 }
@@ -199,20 +233,28 @@ pub fn hostkey_respond(id: &str, trust: bool) {
     }
 }
 
-pub fn auth_respond(id: &str, secret: Option<String>) {
+pub fn auth_respond(id: &str, secret: Option<String>, remember: bool) {
     if let Some(tx) = PENDING_AUTH.lock().unwrap().remove(id) {
-        let _ = tx.send(secret);
+        let _ = tx.send(secret.map(|secret| AuthAnswer { secret, remember }));
     }
 }
 
 
-async fn prompt_secret(app: &Option<AppHandle>, id: &str, info: Value) -> Option<String> {
+async fn prompt_secret(app: &Option<AppHandle>, id: &str, info: Value) -> Option<AuthAnswer> {
     let (tx, rx) = oneshot::channel();
     PENDING_AUTH.lock().unwrap().insert(id.to_string(), tx);
     emit(app, "ssh:auth", json!([id, info]));
     let answer = rx.await.unwrap_or(None);
     PENDING_AUTH.lock().unwrap().remove(id);
     answer
+}
+
+async fn ssh_request<T>(
+    request: impl Future<Output = Result<T, russh::Error>>,
+) -> Result<T, russh::Error> {
+    tokio::time::timeout(CONNECTION_TIMEOUT, request)
+        .await
+        .map_err(|_| russh::Error::ConnectionTimeout)?
 }
 
 async fn try_publickey(
@@ -238,7 +280,7 @@ async fn try_publickey(
                 )
                 .await;
                 match answer {
-                    Some(p) => passphrase = Some(p),
+                    Some(p) => passphrase = Some(p.secret),
                     None => return Err("Authentication cancelled".into()),
                 }
             }
@@ -246,13 +288,16 @@ async fn try_publickey(
         }
     };
     let hash_alg = if key.algorithm().is_rsa() {
-        handle.best_supported_rsa_hash().await.ok().flatten().flatten()
+        ssh_request(handle.best_supported_rsa_hash())
+            .await
+            .ok()
+            .flatten()
+            .flatten()
     } else {
         None
     };
     let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-    match handle
-        .authenticate_publickey(user, key)
+    match ssh_request(handle.authenticate_publickey(user, key))
         .await
         .map_err(|e| e.to_string())?
     {
@@ -261,26 +306,72 @@ async fn try_publickey(
     }
 }
 
+enum PasswordAttempt {
+    Accepted { reusable: bool },
+    Rejected { retry: bool },
+    Incomplete,
+}
+
 async fn try_keyboard_interactive(
     handle: &mut Handle<PattyHandler>,
     user: &str,
     password: &str,
-) -> Result<bool, String> {
-    let mut response = handle
-        .authenticate_keyboard_interactive_start(user, None::<String>)
+    saved: bool,
+) -> Result<PasswordAttempt, String> {
+    let mut response = ssh_request(handle.authenticate_keyboard_interactive_start(user, None::<String>))
         .await
         .map_err(|e| e.to_string())?;
+    let mut answered = false;
+    let mut reusable = false;
     loop {
         match response {
-            KeyboardInteractiveAuthResponse::Success => return Ok(true),
-            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::Success => {
+                return Ok(PasswordAttempt::Accepted { reusable });
+            }
+            KeyboardInteractiveAuthResponse::Failure { partial_success: true, .. } => {
+                return Ok(PasswordAttempt::Incomplete);
+            }
+            KeyboardInteractiveAuthResponse::Failure { .. } => {
+                return Ok(PasswordAttempt::Rejected { retry: answered });
+            }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-
+                if !prompts.is_empty() {
+                    reusable = !answered && matches!(prompts.as_slice(), [prompt]
+                        if !prompt.echo
+                            && prompt.prompt.trim().trim_end_matches(':').trim().eq_ignore_ascii_case("password"));
+                    if saved && !reusable {
+                        return Ok(PasswordAttempt::Incomplete);
+                    }
+                    answered = true;
+                }
                 let answers = prompts.iter().map(|_| password.to_string()).collect();
-                response = handle
-                    .authenticate_keyboard_interactive_respond(answers)
+                response = ssh_request(handle.authenticate_keyboard_interactive_respond(answers))
                     .await
                     .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+}
+
+async fn try_password(
+    handle: &mut Handle<PattyHandler>,
+    user: &str,
+    password: &str,
+    saved: bool,
+) -> Result<PasswordAttempt, String> {
+    match ssh_request(handle.authenticate_password(user, password))
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        AuthResult::Success => Ok(PasswordAttempt::Accepted { reusable: true }),
+        AuthResult::Failure { partial_success: true, .. } => Ok(PasswordAttempt::Incomplete),
+        AuthResult::Failure { remaining_methods, .. } => {
+            if remaining_methods.contains(&MethodKind::Password) {
+                Ok(PasswordAttempt::Rejected { retry: true })
+            } else if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+                try_keyboard_interactive(handle, user, password, saved).await
+            } else {
+                Ok(PasswordAttempt::Rejected { retry: false })
             }
         }
     }
@@ -292,6 +383,7 @@ async fn authenticate(
     id: &str,
     target: &SshTarget,
     user: &str,
+    credential_key: &str,
 ) -> Result<(), String> {
     if let Some(idf) = target
         .identity_file
@@ -299,16 +391,26 @@ async fn authenticate(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match try_publickey(handle, app, id, user, idf).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(e) => return Err(e),
+        if try_publickey(handle, app, id, user, idf).await? {
+            return Ok(());
         }
     }
 
-    for attempt in 1..=3 {
+    let mut attempts = 3;
+    if let Some(password) = ssh_passwords::get(credential_key) {
+        match try_password(handle, user, &password, true).await? {
+            PasswordAttempt::Accepted { .. } => return Ok(()),
+            PasswordAttempt::Rejected { .. } => {
+                ssh_passwords::forget_if_unchanged(credential_key, &password);
+                attempts -= 1;
+            }
+            PasswordAttempt::Incomplete => {}
+        }
+    }
+
+    for attempt in 1..=attempts {
         let prompt = format!("{user}@{}'s password:", target.host);
-        let Some(password) = prompt_secret(
+        let Some(AuthAnswer { secret, remember }) = prompt_secret(
             app,
             id,
             json!({ "kind": "password", "prompt": prompt, "attempt": attempt }),
@@ -317,31 +419,22 @@ async fn authenticate(
         else {
             return Err("Authentication cancelled".into());
         };
-        match handle
-            .authenticate_password(user, &password)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            AuthResult::Success => return Ok(()),
-            AuthResult::Failure {
-                remaining_methods, ..
-            } => {
-                if remaining_methods.contains(&MethodKind::Password) {
-                    continue;
+
+        match try_password(handle, user, &secret, false).await? {
+            PasswordAttempt::Accepted { reusable } => {
+                if remember && (!reusable || ssh_passwords::save(credential_key, &secret).is_err()) {
+                    emit(app, &format!("pty:data:{id}"), "SSH password could not be saved.\r\n".to_string());
                 }
-                if remaining_methods.contains(&MethodKind::KeyboardInteractive)
-                    && try_keyboard_interactive(handle, user, &password).await?
-                {
-                    return Ok(());
-                }
+                return Ok(());
+            }
+            PasswordAttempt::Rejected { retry: true } => {}
+            PasswordAttempt::Rejected { retry: false } | PasswordAttempt::Incomplete => {
                 return Err("Authentication failed".into());
             }
         }
     }
     Err("Authentication failed (too many attempts)".into())
 }
-
-
 
 pub fn exists(id: &str) -> bool {
     SESSIONS.read().unwrap().contains_key(id)
@@ -493,6 +586,108 @@ fn release_claim(id: &str, claim_epoch: u64) {
     PENDING_INPUT.lock().unwrap().remove(id);
 }
 
+fn transient_connect_error(error: &russh::Error) -> bool {
+    match error {
+        russh::Error::ConnectionTimeout | russh::Error::HUP | russh::Error::Disconnect => true,
+        russh::Error::IO(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+        ),
+        _ => false,
+    }
+}
+
+struct HandshakeSocket(Option<std::net::TcpStream>);
+
+impl Drop for HandshakeSocket {
+    fn drop(&mut self) {
+        if let Some(socket) = &self.0 {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+async fn handshake(
+    config: Arc<client::Config>,
+    host: &str,
+    port: u16,
+    handler: PattyHandler,
+) -> Result<Handle<PattyHandler>, russh::Error> {
+    let stream = tokio::net::TcpStream::connect((host, port)).await?;
+    let _ = stream.set_nodelay(true);
+    let socket = stream.into_std()?;
+    let mut guard = HandshakeSocket(Some(socket.try_clone()?));
+    let handle = client::connect_stream(config, tokio::net::TcpStream::from_std(socket)?, handler).await?;
+    guard.0.take();
+    Ok(handle)
+}
+
+async fn connect_transport(
+    app: &Option<AppHandle>,
+    id: &str,
+    host: &str,
+    port: u16,
+    handshake_timeout: Duration,
+    retry_delay: Duration,
+) -> Result<(Handle<PattyHandler>, String), russh::Error> {
+    let config = Arc::new(client::Config {
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 4,
+        ..Default::default()
+    });
+
+    for attempt in 0..CONNECTION_ATTEMPTS {
+        let (host_key, mut status) = watch::channel(HostKeyCheck::Pending);
+        let handler = PattyHandler {
+            id: id.to_string(),
+            app: app.clone(),
+            host: host.to_string(),
+            port,
+            host_key,
+        };
+        let result = {
+            let connecting = handshake(config.clone(), host, port, handler);
+            tokio::pin!(connecting);
+            loop {
+                let waiting = matches!(*status.borrow_and_update(), HostKeyCheck::AwaitingApproval);
+                tokio::select! {
+                    biased;
+                    result = &mut connecting => break result,
+                    change = status.changed() => {
+                        if change.is_err() {
+                            break connecting.await;
+                        }
+                    }
+                    _ = tokio::time::sleep(handshake_timeout), if !waiting => {
+                        break Err(russh::Error::ConnectionTimeout);
+                    }
+                }
+            }
+        };
+        let state = status.borrow().clone();
+        match (result, state) {
+            (Ok(handle), HostKeyCheck::Verified(fingerprint)) => return Ok((handle, fingerprint)),
+            (Ok(_), _) => return Err(russh::Error::UnknownKey),
+            (Err(error), HostKeyCheck::Rejected) => return Err(error),
+            (Err(error), _) if transient_connect_error(&error) && attempt + 1 < CONNECTION_ATTEMPTS => {
+                let base = retry_delay * (1 << attempt);
+                let mut random = [0];
+                let _ = getrandom::fill(&mut random);
+                let jitter = base.mul_f64(f64::from(random[0]) / 510.0);
+                tokio::time::sleep(base + jitter).await;
+            }
+            (Err(error), _) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
 async fn create_inner(
     app: Option<AppHandle>,
     id: &str,
@@ -511,24 +706,15 @@ async fn create_inner(
         .or_else(|| std::env::var("USERNAME").ok())
         .unwrap_or_else(|| "root".into());
 
-    let config = Arc::new(client::Config {
-        keepalive_interval: Some(Duration::from_secs(30)),
-        nodelay: true,
-        ..Default::default()
-    });
-    let handler = PattyHandler {
-        id: id.to_string(),
-        app: app.clone(),
-        host: host.clone(),
-        port,
-    };
-
-    let mut handle = match client::connect(config, (host.as_str(), port), handler).await {
-        Ok(h) => h,
+    let (mut handle, fingerprint) = match connect_transport(
+        &app, id, &host, port, CONNECTION_TIMEOUT, CONNECTION_RETRY_DELAY,
+    ).await {
+        Ok(connected) => connected,
         Err(e) => return fail(&app, id, "connect", e.to_string()),
     };
 
-    if let Err(e) = authenticate(&mut handle, &app, id, &target, &user).await {
+    let credential_key = ssh_passwords::key(&host, port, &user, &fingerprint);
+    if let Err(e) = authenticate(&mut handle, &app, id, &target, &user, &credential_key).await {
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await;
@@ -536,7 +722,7 @@ async fn create_inner(
     }
 
 
-    let channel = match handle.channel_open_session().await {
+    let channel = match ssh_request(handle.channel_open_session()).await {
         Ok(c) => c,
         Err(e) => {
             let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "").await;
@@ -589,7 +775,7 @@ async fn create_inner(
     let loop_epoch = kill_epoch(id);
     tauri::async_runtime::spawn(async move {
         let mut carry: Vec<u8> = Vec::new();
-        let mut exit_status: i64 = 0;
+        let mut exit_status = None;
         let mut eof_deadline: Option<tokio::time::Instant> = None;
         loop {
             let msg = match eof_deadline {
@@ -610,13 +796,17 @@ async fn create_inner(
                         emit(&loop_app, &format!("pty:data:{loop_id}"), text);
                     }
                 }
-                ChannelMsg::ExitStatus { exit_status: s } => exit_status = s as i64,
+                ChannelMsg::ExitStatus { exit_status: s } => exit_status = Some(i64::from(s)),
+                ChannelMsg::ExitSignal { .. } => exit_status = Some(128),
                 ChannelMsg::Eof => {
                     if eof_deadline.is_none() {
                         eof_deadline = Some(tokio::time::Instant::now() + EOF_GRACE);
                     }
                 }
-                ChannelMsg::Close => break,
+                ChannelMsg::Close => {
+                    exit_status.get_or_insert(0);
+                    break;
+                }
                 _ => {}
             }
         }
@@ -635,7 +825,9 @@ async fn create_inner(
             task.abort();
         }
         if still_registered {
-            emit(&loop_app, &format!("pty:exit:{loop_id}"), exit_status);
+            emit(&loop_app, &format!("pty:exit:{loop_id}"), exit_status.unwrap_or_else(|| {
+                if eof_deadline.is_some() { 0 } else { TRANSPORT_LOST }
+            }));
         }
         let mut epochs = KILL_EPOCH.lock().unwrap();
         if epochs.get(&loop_id) == Some(&loop_epoch) {
@@ -1035,7 +1227,7 @@ mod tests {
     async fn answer_auth(id: &str, secret: Option<&str>) {
         wait_event("ssh:auth").await;
 
-        auth_respond(id, secret.map(str::to_string));
+        auth_respond(id, secret.map(str::to_string), false);
     }
 
     async fn wait_program(id:&str,state:&str)->crate::program_state::Update {
@@ -1086,6 +1278,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remembered_password_is_reused_on_the_next_connection() {
+        let env = setup("remembered-password").await;
+        let id = env.id.clone();
+        let target = env.target();
+        let task = tokio::spawn(async move { create(None, &id, target, 80, 24).await });
+        let request: Value = serde_json::from_str(&wait_event("ssh:hostkey").await).unwrap();
+        let fingerprint = request[1]["fingerprint"].as_str().unwrap();
+        let credential_key = ssh_passwords::key("127.0.0.1", env.port, "test", fingerprint);
+        hostkey_respond(&env.id, true);
+        wait_event("ssh:auth").await;
+        auth_respond(&env.id, Some("secret".into()), true);
+        assert_eq!(task.await.unwrap()["success"], true);
+        kill(&env.id);
+        TEST_EVENTS.lock().unwrap().clear();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            create(None, &env.id, env.target(), 80, 24),
+        ).await.expect("the saved password should avoid another prompt");
+        assert_eq!(result["success"], true);
+        assert!(!TEST_EVENTS.lock().unwrap().iter().any(|(event, _)| event == "ssh:auth"));
+        kill(&env.id);
+
+        ssh_passwords::save(&credential_key, "stale password").unwrap();
+        let id = env.id.clone();
+        let target = env.target();
+        let task = tokio::spawn(async move { create(None, &id, target, 80, 24).await });
+        answer_auth(&env.id, Some("secret")).await;
+        assert_eq!(task.await.unwrap()["success"], true);
+        assert!(ssh_passwords::get(&credential_key).is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_retries_without_requiring_authentication() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted, mut connections) = mpsc::unbounded_channel();
+        let accepts = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..CONNECTION_ATTEMPTS {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.write_all(b"SSH-2.0-PattyTest\r\n").await.unwrap();
+                let mut received = Vec::new();
+                let result = stream.read_to_end(&mut received).await;
+                assert!(result.is_ok() || result.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset);
+                assert!(received.starts_with(b"SSH-"));
+                accepted.send(()).unwrap();
+            }
+        });
+        let result = connect_transport(&None, "stalled", "127.0.0.1", port,
+            Duration::from_millis(100), Duration::from_millis(50)).await;
+        assert!(matches!(result, Err(russh::Error::ConnectionTimeout)));
+        tokio::time::timeout(Duration::from_secs(3), accepts)
+            .await.expect("the cancelled handshake must release the socket").unwrap();
+        for _ in 0..CONNECTION_ATTEMPTS {
+            assert_eq!(connections.try_recv(), Ok(()));
+        }
+    }
+
+    #[tokio::test]
     async fn connect_wrong_password_fails_after_retries() {
         let env = setup("badpass").await;
         let id = env.id.clone();
@@ -1098,7 +1350,7 @@ mod tests {
 
         for _ in 0..3 {
             wait_event("ssh:auth").await;
-            auth_respond(&env.id, Some("wrong".into()));
+            auth_respond(&env.id, Some("wrong".into()), false);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
@@ -1177,7 +1429,7 @@ mod tests {
         wait_event("ssh:hostkey").await;
         hostkey_respond(&env.id, true);
         wait_event("ssh:auth").await;
-        auth_respond(&env.id, None);
+        auth_respond(&env.id, None, false);
 
         let result = task.await.unwrap();
         assert_eq!(result["success"], false);
@@ -1209,7 +1461,7 @@ mod tests {
         wait_event("ssh:hostkey").await;
         hostkey_respond(&env.id, true);
         wait_event("ssh:auth").await;
-        auth_respond(&env.id, Some("secret".into()));
+        auth_respond(&env.id, Some("secret".into()), false);
         let result2 = second.await.unwrap();
         assert_eq!(result2["success"], true, "recreate failed: {result2}");
         assert!(exists(&env.id));
@@ -1231,7 +1483,7 @@ mod tests {
 
         hostkey_respond(&env.id, true);
         wait_event("ssh:auth").await;
-        auth_respond(&env.id, Some("secret".into()));
+        auth_respond(&env.id, Some("secret".into()), false);
 
         let result1 = first.await.unwrap();
         let result2 = second.await.unwrap();
@@ -1656,7 +1908,7 @@ mod tests {
         write(&env.id, "early-1;");
         write(&env.id, "early-2;");
         resize(&env.id, 132, 43);
-        auth_respond(&env.id, Some("secret".into()));
+        auth_respond(&env.id, Some("secret".into()), false);
 
         let result = task.await.unwrap();
         assert_eq!(result["success"], true, "create failed: {result}");
@@ -1701,7 +1953,7 @@ mod tests {
         wait_event("ssh:hostkey").await;
         hostkey_respond(&env.id, true);
         wait_event("ssh:auth").await;
-        auth_respond(&env.id, Some("secret".into()));
+        auth_respond(&env.id, Some("secret".into()), false);
 
         for task in tasks {
             let result = task.await.unwrap();

@@ -5,7 +5,10 @@ import styles from './PromptDialog.module.css'
 export interface PromptOptions {
   title: string
   defaultValue?: string
-  onSubmit: (value: string) => void
+  onSubmit: (value: string, confirmed?: boolean) => void
+  confirmationLabel?: string
+  dismissOnOutside?: boolean
+  resetKey?: object
   onCancel: () => void
                                                       
   secret?: boolean
@@ -25,26 +28,38 @@ interface PromptDialogProps {
 export function PromptDialog({ show, options }: PromptDialogProps) {
   const { mounted, exiting } = useAnimatedMount(show, 200)
   const [value, setValue] = useState(options.defaultValue || '')
+  const [confirmed, setConfirmed] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    if (show) {
-      setValue(options.defaultValue || '')
-      if (!options.hideInput) inputRef.current?.select()
+    setValue(show ? options.defaultValue || '' : '')
+    setConfirmed(false)
+    if (show && !options.hideInput) {
+      inputRef.current?.focus()
+      inputRef.current?.select()
     }
-  }, [show, options.defaultValue, options.hideInput])
+  }, [show, options.defaultValue, options.hideInput, options.resetKey, mounted])
 
   const handleSubmit = () => {
-    options.onSubmit(value)
+    if (!show) return
+    if (options.confirmationLabel) options.onSubmit(value, confirmed)
+    else options.onSubmit(value)
   }
 
   const handleCancel = () => {
-    options.onCancel()
+    if (show) options.onCancel()
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') handleSubmit()
-    if (e.key === 'Escape') handleCancel()
+    if (e.key === 'Enter' && (e.target === e.currentTarget || e.target === inputRef.current)) {
+      e.preventDefault()
+      handleSubmit()
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      handleCancel()
+    }
   }
 
   if (!mounted) return null
@@ -52,9 +67,17 @@ export function PromptDialog({ show, options }: PromptDialogProps) {
   return (
     <div
       className={`${styles.overlay} ${exiting ? styles.overlayExit : ''}`}
-      onMouseDown={(e) => { if (e.target === e.currentTarget) handleCancel() }}
+      onMouseDown={(e) => {
+        if (e.target !== e.currentTarget) return
+        if (options.dismissOnOutside === false) e.preventDefault()
+        else handleCancel()
+      }}
     >
-      <div
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          handleSubmit()
+        }}
         className={`${styles.dialog} ${exiting ? styles.dialogExit : ''}`}
         role="dialog"
         aria-modal="true"
@@ -68,16 +91,23 @@ export function PromptDialog({ show, options }: PromptDialogProps) {
             ref={inputRef}
             className={styles.input}
             type={options.secret ? 'password' : 'text'}
+            autoComplete={options.secret ? 'off' : undefined}
             value={value}
             onChange={(e) => setValue(e.target.value)}
             autoFocus
           />
         )}
+        {options.confirmationLabel && (
+          <label className={styles.confirmation}>
+            <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+            {options.confirmationLabel}
+          </label>
+        )}
         <div className={styles.buttons}>
           <button type="button" className={styles.cancelBtn} onClick={handleCancel}>Cancel</button>
-          <button type="button" className={styles.okBtn} onClick={handleSubmit} autoFocus={options.hideInput}>{options.okLabel ?? 'OK'}</button>
+          <button type="submit" className={styles.okBtn} autoFocus={options.hideInput}>{options.okLabel ?? 'OK'}</button>
         </div>
-      </div>
+      </form>
     </div>
   )
 }
