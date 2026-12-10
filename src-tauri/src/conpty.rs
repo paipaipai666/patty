@@ -56,7 +56,14 @@ pub(crate) fn ensure() -> Result<(), String> {
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         let resources = crate::pty::resource_dir();
         let resources = (!resources.as_os_str().is_empty()).then_some(resources.as_path());
-        load(&runtime_directory(&executable, resources)?)
+        let directory = runtime_directory(&executable, resources)?;
+        if !directory.is_dir() {
+            let build_directory = runtime_directory(&executable, Some(Path::new(env!("OUT_DIR"))))?;
+            if build_directory.is_dir() {
+                return load(&build_directory);
+            }
+        }
+        load(&directory)
     }).clone()
 }
 
@@ -67,6 +74,14 @@ mod tests {
     #[test]
     fn independent_runtime_is_loaded_before_spawning_a_terminal() {
         assert_eq!(ensure(), Ok(()));
+    }
+
+    #[test]
+    fn cargo_build_stages_the_runtime_in_its_output_directory() {
+        let output = Path::new(env!("OUT_DIR"));
+        let directory = runtime_directory(&output.join("patty.exe"), Some(output)).unwrap();
+        assert!(directory.join("conpty.dll").is_file(), "{}", directory.display());
+        assert!(directory.join("OpenConsole.exe").is_file(), "{}", directory.display());
     }
 
     #[test]

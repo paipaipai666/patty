@@ -8,8 +8,7 @@ fn main() {
     let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let source = root.join("../resources/conpty").join(architecture);
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let profile = output.ancestors().nth(3).expect("Cargo profile directory");
-    let destination = profile.join("conpty").join(architecture);
+    let destination = output.join("conpty").join(architecture);
     std::fs::create_dir_all(&destination).expect("Create ConPTY runtime directory");
     println!("cargo:rerun-if-changed=../resources/conpty.lock.json");
     for name in ["conpty.dll", "OpenConsole.exe"] {
