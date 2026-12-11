@@ -9,7 +9,7 @@ for (const [file, pattern, replacement] of [
 
   [
     'src-tauri/Cargo.lock',
-    /(\[\[package\]\]\nname = "patty"\nversion = )".*"/,
+    /(\[\[package\]\]\r?\nname = "patty"\r?\nversion = )".*"/,
     `$1"${version}"`
   ]
 ]) {
