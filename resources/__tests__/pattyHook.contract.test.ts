@@ -154,6 +154,11 @@ describe('patty-hook.ps1 contract', () => {
     expect(body.event).toBe('error_server_error')
   })
 
+  it.each(['claude-code', 'qwen-code'])('%s StopFailure reads the documented error field', T, async (source) => {
+    const body = await runHook(JSON.stringify({ hook_event_name: 'StopFailure', error: 'rate_limit' }), ['-Source', source])
+    expect(body).toMatchObject({ event: 'error_rate_limit', source })
+  })
+
   it('Claude SessionStart: hook_event_name → session_start', T, async () => {
     const body = await runHook(JSON.stringify({ hook_event_name: 'SessionStart' }))
     expect(body.event).toBe('session_start')

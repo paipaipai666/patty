@@ -340,6 +340,111 @@ fn locate_codex_session(conversation_id: &str) -> Option<PathBuf> {
     None
 }
 
+fn parse_omp_transcript(content: &str, conversation_id: &str) -> Vec<Turn> {
+    let mut records = content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let Some(header) = records.next() else {
+        return Vec::new();
+    };
+    if string_field(&header, "type") != Some("session")
+        || string_field(&header, "id") != Some(conversation_id)
+    {
+        return Vec::new();
+    }
+
+    let entries: Vec<_> = records.collect();
+    let by_id: HashMap<_, _> = entries
+        .iter()
+        .filter_map(|entry| string_field(entry, "id").map(|id| (id, entry)))
+        .collect();
+    let mut leaf = entries
+        .iter()
+        .rev()
+        .find_map(|entry| string_field(entry, "id"));
+    let mut branch = Vec::new();
+    while let Some(entry) = leaf.and_then(|id| by_id.get(id)) {
+        if branch.len() == by_id.len() {
+            return Vec::new();
+        }
+        branch.push(*entry);
+        leaf = string_field(entry, "parentId");
+    }
+
+    let mut turns = Vec::new();
+    let mut current: Option<Turn> = None;
+    for entry in branch.into_iter().rev() {
+        if string_field(entry, "type") != Some("message") {
+            continue;
+        }
+        let body = record(entry, "message");
+        match string_field(body, "role") {
+            Some("user") => {
+                let blocks = record(body, "content");
+                let text = claude_user_text(blocks).or_else(|| {
+                    blocks.as_array()?.iter()
+                        .any(|part| string_field(part, "type") == Some("image"))
+                        .then(|| "Attachment prompt".into())
+                });
+                let (Some(text), Some(entry_id)) = (text, string_field(entry, "id")) else {
+                    continue;
+                };
+                finish_turn(&mut turns, current.take());
+                current = Some(Turn {
+                    entry_id: entry_id.into(),
+                    ordinal: turns.len() as u32 + 1,
+                    preview: preview_text(&text),
+                    created_at: string_field(entry, "timestamp").map(str::to_string),
+                    messages: vec![message("user", "text", &text)],
+                });
+            }
+            Some("assistant") => {
+                let Some(turn) = current.as_mut() else {
+                    continue;
+                };
+                for part in record(body, "content").as_array().into_iter().flatten() {
+                    match string_field(part, "type") {
+                        Some("text") => {
+                            if let Some(text) = string_field(part, "text") {
+                                turn.messages.push(message("assistant", "text", text));
+                            }
+                        }
+                        Some("toolCall") => {
+                            if let Some(name) = string_field(part, "name") {
+                                turn.messages.push(message("assistant", "tool", name));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    finish_turn(&mut turns, current);
+    turns
+}
+
+fn locate_omp_session(conversation_id: &str) -> Option<PathBuf> {
+    if let Some(agent) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|value| !value.is_empty()) {
+        if let Some(path) = find_newest(&PathBuf::from(agent).join("sessions"), conversation_id, true) {
+            return Some(path);
+        }
+    }
+    let root = config_root("PI_CONFIG_DIR", ".omp")?;
+    if let Some(path) = find_newest(&root.join("agent/sessions"), conversation_id, true) {
+        return Some(path);
+    }
+    for profile in fs::read_dir(root.join("profiles")).ok()?.flatten() {
+        if profile.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if let Some(path) = find_newest(&profile.path().join("agent/sessions"), conversation_id, true) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn load_turns(source: &str, conversation_id: &str) -> Result<Vec<Turn>, String> {
     if !valid_conversation_id(conversation_id) {
         return Err("Invalid conversation identifier.".into());
@@ -347,6 +452,7 @@ fn load_turns(source: &str, conversation_id: &str) -> Result<Vec<Turn>, String> 
     let path = match source {
         "claude-code" | "claude" => locate_claude_session(conversation_id),
         "codex" => locate_codex_session(conversation_id),
+        "omp" => locate_omp_session(conversation_id),
         _ => None,
     }
     .ok_or_else(|| "No local session file was found for this conversation.".to_string())?;
@@ -365,6 +471,7 @@ fn load_turns(source: &str, conversation_id: &str) -> Result<Vec<Turn>, String> 
     let turns = match source {
         "claude-code" | "claude" => parse_claude_transcript(&content),
         "codex" => parse_codex_transcript(&content),
+        "omp" => parse_omp_transcript(&content, conversation_id),
         _ => return Err("Unsupported conversation source.".into()),
     };
     if turns.is_empty() {
@@ -433,7 +540,8 @@ fn source_name(source: &str) -> Result<String, String> {
     match source {
         "claude-code" | "claude" => Ok("claude".into()),
         "codex" => Ok("codex".into()),
-        _ => Err("Conversation history is only available for Claude Code and Codex.".into()),
+        "omp" => Ok("omp".into()),
+        _ => Err("Conversation history is unavailable for this agent.".into()),
     }
 }
 
@@ -466,6 +574,9 @@ fn find_newest(root: &Path, conversation_id: &str, deep: bool) -> Option<PathBuf
                 if deep && depth < 8 {
                     stack.push((path, depth + 1));
                 }
+                continue;
+            }
+            if !file_type.is_file() || path.extension().is_none_or(|extension| extension != "jsonl") {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -599,6 +710,22 @@ mod tests {
             .iter()
             .any(|item| item.kind == "tool" && item.text.contains("shell")));
         assert_eq!(turns[1].preview, "Second request");
+    }
+
+    #[test]
+    fn omp_history_reads_only_the_latest_persisted_branch() {
+        let content = r#"{"type":"session","version":3,"id":"session-a"}
+{"type":"message","id":"base","parentId":null,"timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":[{"type":"text","text":"First prompt"}]}}
+{"type":"message","id":"old","parentId":"base","message":{"role":"user","content":"Discarded prompt"}}
+{"type":"message","id":"active","parentId":"base","message":{"role":"user","content":"Current prompt"}}
+{"type":"message","id":"answer","parentId":"active","message":{"role":"assistant","content":[{"type":"toolCall","name":"read"},{"type":"text","text":"Current answer"}]}}
+{"type":"message","id":"partial"#;
+        let turns = parse_omp_transcript(content, "session-a");
+        assert_eq!(turns.iter().map(|turn| turn.entry_id.as_str()).collect::<Vec<_>>(), ["base", "active"]);
+        assert_eq!(turns[1].preview, "Current prompt");
+        assert_eq!(turns[1].messages[1], message("assistant", "tool", "read"));
+        assert_eq!(turns[1].messages[2], message("assistant", "text", "Current answer"));
+        assert!(parse_omp_transcript(content, "different-session").is_empty());
     }
 
     #[test]

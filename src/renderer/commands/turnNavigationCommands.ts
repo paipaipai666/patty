@@ -5,21 +5,16 @@ import { useSessionHistoryStore } from '../store/sessionHistoryStore'
 import { useSessionStore } from '../store/sessionStore'
 import type { AppCommand, CommandFocus } from './applicationCommands'
 
-function focusedAiType() {
-	const sessionId = getFocusedSessionId()
-	return sessionId ? useSessionStore.getState().sessions.find(session => session.id === sessionId)?.aiType ?? null : null
-}
-
 export function createTurnNavigationCommands(shortcuts: Pick<ShortcutMap, 'turnDirectory' | 'previousTurn' | 'nextTurn' | 'returnToLive'>, toggleDirectory: () => CommandFocus): AppCommand[] {
-	const sessionAiType = () => focusedAiType()
-	const historyMode = () => {
-		const aiType = sessionAiType()
+	const historyMode = (sessionId: string) => {
+		const aiType = useSessionStore.getState().sessions.find(session => session.id === sessionId)?.aiType
 		return aiType === 'claude' || aiType === 'codex'
+			|| (aiType === 'omp' && useOmpNavigationStore.getState().byPane[sessionId]?.status === 'unavailable')
 	}
 	const disabledReason = () => {
 		const sessionId = getFocusedSessionId()
 		if (!sessionId) return 'Select a terminal first'
-		if (historyMode()) {
+		if (historyMode(sessionId)) {
 			const state = useSessionHistoryStore.getState().byPane[sessionId]
 			if (!state || state.status === 'idle' || state.status === 'loading') return 'Loading conversation history'
 			if (state.status === 'unavailable') return 'No local session history is available for this terminal'
@@ -38,7 +33,7 @@ export function createTurnNavigationCommands(shortcuts: Pick<ShortcutMap, 'turnD
 	const navigate = (direction: -1 | 1): CommandFocus => {
 		const sessionId = getFocusedSessionId()
 		if (sessionId) {
-			if (historyMode()) useSessionHistoryStore.getState().step(sessionId, direction)
+			if (historyMode(sessionId)) useSessionHistoryStore.getState().step(sessionId, direction)
 			else void useOmpNavigationStore.getState().relative(sessionId, direction)
 		}
 		return 'focused-terminal'
@@ -50,7 +45,7 @@ export function createTurnNavigationCommands(shortcuts: Pick<ShortcutMap, 'turnD
 		{ id: 'returnToLive', label: 'Return to live terminal', group: 'Navigation', description: 'Current pane · Leave conversation history', keywords: '对话 返回 实时 最新', shortcut: shortcuts.returnToLive, disabledReason, run: () => {
 			const sessionId = getFocusedSessionId()
 			if (sessionId) {
-				if (historyMode()) useSessionHistoryStore.getState().clearSelection(sessionId)
+				if (historyMode(sessionId)) useSessionHistoryStore.getState().clearSelection(sessionId)
 				else void useOmpNavigationStore.getState().returnLive(sessionId)
 			}
 			return 'focused-terminal'

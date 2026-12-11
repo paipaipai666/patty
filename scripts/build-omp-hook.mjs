@@ -8,6 +8,7 @@ const root = resolve(here, '..')
 const entry = join(root, 'resources', 'omp-patty-hook.ts')
 const outFile = join(root, 'resources', 'omp-patty-hook.bundle.js')
 const liteModule = join(root, 'integrations', 'omp', 'progressive-highlight-lite.ts')
+const standardNavigation = join(root, 'integrations', 'omp', 'standard-navigation.ts')
 const scratch = join(root, 'output', 'omp-standard')
 const checkMode = process.argv.includes('--check')
 const bundleName = 'omp-patty-hook.bundle.js'
@@ -33,6 +34,7 @@ function assertBundleClean(content) {
   const problems = []
   if (/(?:^|\n)\s*(?:import|export)[^\n]*?\bfrom\s*['"]\.[^'"]*['"]/.test(content)) problems.push('relative import')
   if (/\bimport\s*\(\s*['"]\.[^'"]*['"]\s*\)/.test(content)) problems.push('relative dynamic import')
+  if (/(?:\bfrom\s*|\b(?:import|require)\s*\(\s*)['"]@oh-my-pi\/pi-tui\//.test(content)) problems.push('static legacy OMP UI import')
   if (content.includes('new Worker(')) problems.push('new Worker(')
   if (problems.length) throw new Error(`bundle must not contain ${problems.join(', ')}`)
 }
@@ -44,20 +46,49 @@ const outdir = checkMode ? join(scratch, 'check') : join(root, 'resources')
 mkdirSync(outdir, { recursive: true })
 
 const runner = join(scratch, 'build-runner.mjs')
-const runnerSource = `const result = await Bun.build({
+const runnerSource = `const liteHighlighting = {
+  name: 'progressive-highlight-lite',
+  setup(build) {
+    build.onResolve({ filter: /^\\.\\/progressive-highlight$/ }, () => ({ path: ${JSON.stringify(liteModule)} }))
+  }
+}
+
+const legacy = await Bun.build({
+  entrypoints: [${JSON.stringify(standardNavigation)}],
+  target: 'node',
+  format: 'cjs',
+  external: ['@oh-my-pi/*'],
+  plugins: [liteHighlighting]
+})
+const legacySource = await legacy.outputs[0].text()
+const legacyImports = [...new Set(new Bun.Transpiler({ loader: 'js' }).scanImports(legacySource).map(entry => entry.path))]
+if (!legacyImports.length || legacyImports.some(name => !name.startsWith('@oh-my-pi/pi-tui/'))) {
+  throw new Error('unexpected legacy OMP navigation dependencies: ' + legacyImports.join(', '))
+}
+
+const lazyLegacy = {
+  name: 'lazy-legacy-omp-navigation',
+  setup(build) {
+    build.onLoad({ filter: /[\\\\/]load-standard-navigation\\.ts$/ }, () => ({
+      loader: 'js',
+      contents: 'let loaded; export function loadStandardNavigation() { return loaded ??= initialize(); }\\n' +
+        'async function initialize() {\\n' +
+        'const imports = new Map(await Promise.all(' + JSON.stringify(legacyImports) + '.map(async name => [name, await import(name)])));\\n' +
+        'const module = { exports: {} };\\n' +
+        'const loadHostModule = name => { if (!imports.has(name)) throw new Error("unknown legacy OMP dependency: " + name); return imports.get(name); };\\n' +
+        legacySource.replace(/\\brequire\\(/g, 'loadHostModule(') + '\\nreturn module.exports;\\n}'
+    }))
+  }
+}
+
+const result = await Bun.build({
   entrypoints: [${JSON.stringify(entry)}],
   outdir: ${JSON.stringify(outdir)},
   naming: ${JSON.stringify(bundleName)},
   target: 'bun',
   format: 'esm',
-  external: ['@oh-my-pi/*'],
   banner: ${JSON.stringify(banner)},
-  plugins: [{
-    name: 'progressive-highlight-lite',
-    setup(build) {
-      build.onResolve({ filter: /^\\.\\/progressive-highlight$/ }, () => ({ path: ${JSON.stringify(liteModule)} }))
-    }
-  }]
+  plugins: [lazyLegacy]
 })
 if (!result.success) {
   for (const log of result.logs) console.error(log)

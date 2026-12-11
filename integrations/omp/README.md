@@ -1,6 +1,8 @@
 # OMP native navigation companion (legacy test harness)
 
-This folder is the old isolated OMP 18.13.3 test harness. The product path is now the standard `omp` 18.17.0 extension: `scripts/build-omp-hook.mjs` generates `resources/omp-patty-hook.bundle.js`, and `src-tauri/src/installer.rs` copies it to `%USERPROFILE%\.omp\agent\extensions\patty-notifier.ts`. The scripts below remain only for module regression tests and historical evidence; they are not a user startup path.
+Patty installs `resources/omp-patty-hook.bundle.js` as `%USERPROFILE%\.omp\agent\extensions\patty-notifier.ts`. The extension reports session status independently of the OMP UI. The native history adapter loads when the host exposes the OMP 18.17 terminal interfaces. On newer hosts, Patty can show read-only history from the saved session.
+
+This folder also contains the isolated OMP 18.13.3 companion used for regression tests.
 
 The companion adds history navigation to an isolated copy of OMP 18.13.3. History appears in the same terminal through OMP's fullscreen TUI overlay. Returning to live resumes the original transcript renderer and its pending history batches.
 

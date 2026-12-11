@@ -3,6 +3,7 @@
 
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { loadStandardNavigation } from '../integrations/omp/load-standard-navigation'
 import type { StandardNavigation, StandardSessionManager, StandardTui } from '../integrations/omp/standard-navigation'
 
 interface OmpWidget {
@@ -41,7 +42,9 @@ function captureStandardTui(ctx: OmpExtensionContext): StandardTui | undefined {
     return undefined
   }
   try { ui.setWidget('patty-navigation', undefined) } catch {}
-  return captured
+  if (captured && typeof captured.addPaintListener === 'function' && typeof captured.addInputListener === 'function'
+    && typeof captured.renderNow === 'function' && typeof captured.showOverlay === 'function') return captured
+  return undefined
 }
 
 export default function PattyNotifier(pi: OmpExtensionApi): void {
@@ -57,6 +60,7 @@ export default function PattyNotifier(pi: OmpExtensionApi): void {
   let conversationId: string | undefined
   let navigation: ReturnType<typeof startNavigationBridge> | undefined
   let standardNavigation: StandardNavigation | undefined
+  let binding = 0
 
   const refreshListeners = new Set<() => void>()
   const subscribe = (listener: () => void): (() => void) => {
@@ -65,7 +69,7 @@ export default function PattyNotifier(pi: OmpExtensionApi): void {
   }
   const refresh = (): void => { for (const listener of refreshListeners) listener() }
 
-  for (const event of ['message_end', 'turn_end', 'session_switch', 'session_branch', 'session_compact']) {
+  for (const event of ['message_end', 'turn_end', 'session_branch', 'session_compact']) {
     pi.on(event, () => { refresh() })
   }
 
@@ -112,29 +116,42 @@ export default function PattyNotifier(pi: OmpExtensionApi): void {
 
   let aliveStarted = false
 
-  pi.on('session_start', async (_event: unknown, ctx: OmpExtensionContext) => {
+  const stopNavigation = () => {
+    binding++
     navigation?.stop()
+    navigation = undefined
     standardNavigation?.dispose()
     standardNavigation = undefined
+  }
+
+  const bindSession = async (_event: unknown, ctx: OmpExtensionContext) => {
+    stopNavigation()
+    const currentBinding = binding
     const transcript = ctx.ui?.transcript
-    conversationId = ctx.ui?.transcript?.getPosition().sessionId ?? ctx.sessionManager?.getSessionId()
+    conversationId = transcript?.getPosition().sessionId ?? ctx.sessionManager?.getSessionId()
+    if (!aliveStarted) {
+      aliveStarted = true
+      ctx.setInterval(() => { void notifyPatty('alive') }, 5000)
+    }
     await notifyPatty('session_created')
+    if (binding !== currentBinding || !SECRET) return
     const onSession = async (sessionId: string) => {
       const changed = conversationId !== sessionId
       conversationId = sessionId
       await notifyPatty(changed ? 'session_created' : 'alive')
     }
-    if (transcript && SECRET) {
+    if (transcript) {
       navigation = startNavigationBridge({
         baseUrl: `http://127.0.0.1:${PATTY_PORT}`, paneId: PANE_ID, secret: SECRET,
         origin, transcript, onSession
       })
-    } else if (!transcript && SECRET) {
+    } else {
       const tui = captureStandardTui(ctx)
       const sessionManager = ctx.sessionManager
       if (tui && sessionManager) {
-        const { createStandardNavigation } = await import('../integrations/omp/standard-navigation')
-        const controller = createStandardNavigation({ ui: tui, sessionManager, cwd: ctx.cwd ?? process.cwd(), subscribe })
+        const adapter = await loadStandardNavigation().catch(() => undefined)
+        if (!adapter || binding !== currentBinding) return
+        const controller = adapter.createStandardNavigation({ ui: tui, sessionManager, cwd: ctx.cwd ?? process.cwd(), subscribe })
         standardNavigation = controller
         navigation = startNavigationBridge({
           baseUrl: `http://127.0.0.1:${PATTY_PORT}`, paneId: PANE_ID, secret: SECRET,
@@ -142,17 +159,21 @@ export default function PattyNotifier(pi: OmpExtensionApi): void {
         })
       }
     }
-    if (!aliveStarted) {
-      aliveStarted = true
+  }
 
-      ctx.setInterval(() => { void notifyPatty('alive') }, 5000)
+  pi.on('session_start', bindSession)
+
+  pi.on('session_switch', async (event, ctx) => {
+    const nextSession = ctx.ui?.transcript?.getPosition().sessionId ?? ctx.sessionManager?.getSessionId()
+    if (nextSession && nextSession !== conversationId) {
+      await bindSession(event, ctx)
+    } else {
+      refresh()
     }
   })
 
   pi.on('session_shutdown', () => {
-    navigation?.stop()
-    standardNavigation?.dispose()
-    standardNavigation = undefined
+    stopNavigation()
     notifyPattyDetached('session_deleted')
   })
 

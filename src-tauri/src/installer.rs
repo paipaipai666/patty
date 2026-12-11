@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const HOOK_MATCHER: &str = "permission_prompt|idle_prompt|elicitation_dialog";
-const STOP_FAILURE_MATCHER: &str = "rate_limit|overloaded|authentication_failed|oauth_org_not_allowed|billing_error|invalid_request|model_not_found|server_error|max_output_tokens|unknown";
 
 fn integration_home_override(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>, &'static str> {
     let Some(value) = value else { return Ok(None) };
@@ -41,17 +40,27 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
-pub fn claude_settings_path() -> Option<PathBuf> {
+fn config_path_override(name: &str) -> Option<PathBuf> {
+    if std::env::var_os("PATTY_E2E_INTEGRATION_HOME").is_some() {
+        return None;
+    }
+    std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
 
-    home_dir().map(|h| h.join(".claude").join("settings.json"))
+fn config_root(override_name: &str, fallback: &str) -> Option<PathBuf> {
+    config_path_override(override_name).or_else(|| home_dir().map(|home| home.join(fallback)))
+}
+
+pub fn claude_settings_path() -> Option<PathBuf> {
+    config_root("CLAUDE_CONFIG_DIR", ".claude").map(|root| root.join("settings.json"))
 }
 
 fn claude_legacy_local_settings_path() -> Option<PathBuf> {
-    home_dir().map(|h| h.join(".claude").join("settings.local.json"))
+    config_root("CLAUDE_CONFIG_DIR", ".claude").map(|root| root.join("settings.local.json"))
 }
 
 pub fn codex_settings_path() -> Option<PathBuf> {
-    home_dir().map(|h| h.join(".codex").join("hooks.json"))
+    config_root("CODEX_HOME", ".codex").map(|root| root.join("hooks.json"))
 }
 
 pub fn qwen_settings_path() -> Option<PathBuf> {
@@ -59,9 +68,15 @@ pub fn qwen_settings_path() -> Option<PathBuf> {
 }
 
 pub fn copilot_hooks_dir() -> Option<PathBuf> {
-    home_dir().map(|h| h.join(".copilot").join("hooks"))
+    config_root("COPILOT_HOME", ".copilot").map(|root| root.join("hooks"))
 }
 
+fn opencode_plugin_path() -> Option<PathBuf> {
+    let config = config_path_override("OPENCODE_CONFIG_DIR").or_else(|| {
+        config_root("XDG_CONFIG_HOME", ".config").map(|root| root.join("opencode"))
+    })?;
+    Some(config.join("plugins").join("patty-notifier.ts"))
+}
 fn hook_script_source() -> PathBuf {
     let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -122,7 +137,7 @@ pub fn ensure_hook_script_exists() -> PathBuf {
 fn cmd_hook(matcher: &str, command: String) -> Value {
     json!({
         "matcher": matcher,
-        "hooks": [{ "type": "command", "command": command, "timeoutSec": 5 }]
+        "hooks": [{ "type": "command", "command": command, "timeout": 5 }]
     })
 }
 
@@ -225,7 +240,7 @@ fn apply_claude_hooks(settings: &mut Value, hook_script_path: &str) {
 
     upsert_hook(hooks, "Notification", cmd_hook(HOOK_MATCHER, base.clone()), is_patty_hook);
     upsert_hook(hooks, "Stop", cmd_hook("", base.clone()), is_patty_hook);
-    upsert_hook(hooks, "StopFailure", cmd_hook(STOP_FAILURE_MATCHER, base.clone()), is_patty_hook);
+    upsert_hook(hooks, "StopFailure", cmd_hook("", base.clone()), is_patty_hook);
     upsert_hook(hooks, "SessionStart", cmd_hook("startup|resume", with_event("session_start")), is_patty_hook);
     upsert_hook(hooks, "SessionEnd", cmd_hook("", with_event("session_end")), is_patty_hook);
     upsert_hook(hooks, "PreToolUse", cmd_hook("", with_event("pre_tool_use")), is_patty_hook);
@@ -451,11 +466,8 @@ fn remove_file_if_present(path: PathBuf, what: &str) {
 }
 
 pub fn remove_opencode_plugin() {
-    if let Some(home) = home_dir() {
-        remove_file_if_present(
-            home.join(".config").join("opencode").join("plugins").join("patty-notifier.ts"),
-            "opencode plugin",
-        );
+    if let Some(path) = opencode_plugin_path() {
+        remove_file_if_present(path, "opencode plugin");
     }
 }
 
@@ -500,19 +512,18 @@ fn sync_hook_file(source: &Path, dest: &Path) -> std::io::Result<HookSync> {
 }
 
 pub fn ensure_opencode_plugin() {
-    let Some(home) = home_dir() else {
+    let Some(dest) = opencode_plugin_path() else {
         eprintln!("[installer] no home directory (USERPROFILE/HOME unset) — skipping opencode plugin install");
         return;
     };
     let source = opencode_plugin_source();
-    let dest_dir = home.join(".config").join("opencode").join("plugins");
-    let dest = dest_dir.join("patty-notifier.ts");
-    if let Err(e) = fs::create_dir_all(&dest_dir) {
+    let Some(dest_dir) = dest.parent() else { return };
+    if let Err(e) = fs::create_dir_all(dest_dir) {
         eprintln!("[installer] opencode plugin dir: {e}");
         return;
     }
     if source.exists() {
-        if let Err(e) = fs::copy(&source, &dest) {
+        if let Err(e) = sync_hook_file(&source, &dest) {
             eprintln!("[installer] opencode plugin copy: {e}");
         }
     } else {
@@ -695,7 +706,7 @@ mod tests {
         apply_claude_hooks(&mut settings, "X/patty-hook.ps1");
         for key in ["Notification", "Stop", "StopFailure", "SessionStart", "SessionEnd", "PreToolUse", "PostToolUse", "UserPromptSubmit"] {
             let entry = &settings["hooks"][key][0]["hooks"][0];
-            assert_eq!(entry["timeoutSec"], 5, "{key} is missing a timeout");
+            assert_eq!(entry["timeout"], 5, "{key} is missing a timeout");
         }
     }
 
@@ -705,7 +716,7 @@ mod tests {
         apply_codex_hooks(&mut settings, "X/patty-hook.ps1");
         for key in ["SessionStart", "PermissionRequest", "Stop", "PreToolUse", "PostToolUse", "UserPromptSubmit"] {
             let entry = &settings["hooks"][key][0]["hooks"][0];
-            assert_eq!(entry["timeoutSec"], 5, "{key} is missing a timeout");
+            assert_eq!(entry["timeout"], 5, "{key} is missing a timeout");
         }
     }
 
@@ -715,7 +726,7 @@ mod tests {
         apply_qwen_hooks(&mut settings, "X/patty-hook.ps1");
         for key in ["SessionStart", "SessionEnd", "Notification", "PermissionRequest", "Stop", "StopFailure", "PreToolUse", "PostToolUse", "UserPromptSubmit"] {
             let entry = &settings["hooks"][key][0]["hooks"][0];
-            assert_eq!(entry["timeoutSec"], 5, "{key} is missing a timeout");
+            assert_eq!(entry["timeout"], 5, "{key} is missing a timeout");
         }
     }
 

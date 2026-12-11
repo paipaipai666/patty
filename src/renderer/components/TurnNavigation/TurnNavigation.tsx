@@ -67,12 +67,6 @@ function OmpTurnNavigation({ open, onOpenChange, blocked }: { open: boolean; onO
   const visible = results.slice(first, end).map((turn, offset) => ({ turn, index: first + offset }))
   if (active && (activeIndex < first || activeIndex >= end) && focused) visible.push({ turn: active, index: activeIndex })
 
-  useEffect(() => {
-    if (!sessionId) return
-    void useOmpNavigationStore.getState().start(sessionId)
-    return () => useOmpNavigationStore.getState().stop(sessionId)
-  }, [sessionId])
-
   const previousSession = useRef(sessionId)
   useEffect(() => {
     if (previousSession.current === sessionId) return
@@ -257,6 +251,15 @@ function OmpTurnNavigation({ open, onOpenChange, blocked }: { open: boolean; onO
 export function TurnNavigation(props: { open: boolean; onOpenChange: (open: boolean) => void; blocked: boolean }) {
   const sessionId = useWorkspaceStore(() => getFocusedSessionId())
   const aiType = useSessionStore(state => sessionId ? state.sessions.find(session => session.id === sessionId)?.aiType : null)
-  if (aiType === 'claude' || aiType === 'codex') return <SessionHistoryNavigation {...props} />
+  const nativeStatus = useOmpNavigationStore(store => sessionId ? store.byPane[sessionId]?.status : undefined)
+  const localHistory = aiType === 'claude' || aiType === 'codex'
+
+  useEffect(() => {
+    if (!sessionId || localHistory) return
+    void useOmpNavigationStore.getState().start(sessionId)
+    return () => useOmpNavigationStore.getState().stop(sessionId)
+  }, [sessionId, localHistory])
+
+  if (localHistory || (aiType === 'omp' && nativeStatus === 'unavailable')) return <SessionHistoryNavigation {...props} />
   return <OmpTurnNavigation {...props} />
 }

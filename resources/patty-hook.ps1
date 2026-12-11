@@ -70,7 +70,8 @@ try {
                         }
                         "stopfailure" {
 
-                            if ($inputData.type) { $eventType = "error_$($inputData.type)" }
+                            if (($inputData.error -is [string]) -and $inputData.error) { $eventType = "error_$($inputData.error)" }
+                            elseif ($inputData.type) { $eventType = "error_$($inputData.type)" }
                             elseif ($inputData.error_type) { $eventType = "error_$($inputData.error_type)" }
                             else { $eventType = "error" }
                         }

@@ -25,6 +25,7 @@
     "src/renderer/themes/*.json",
     "resources/**/*.ts",
     "e2e/visual/**/*.tsx",
+    "integrations/omp/load-standard-navigation.ts",
     "integrations/omp/standard-navigation.ts",
     "integrations/omp/native-navigation.ts",
     "integrations/omp/canonical-renderer.ts",

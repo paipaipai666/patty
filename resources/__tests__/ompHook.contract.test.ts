@@ -103,6 +103,29 @@ describe('PattyNotifier (omp extension)', () => {
     await vi.waitFor(() => expect(posted.map((p) => p.event)).toEqual(['alive']))
   })
 
+  it('keeps notifications bound to the active session with the reactive widget host', async () => {
+    let sessionId = 'initial'
+    const reactiveHost = { size: () => ({ columns: 100, rows: 30 }), requestRender: vi.fn() }
+    const modernContext = {
+      ...ctx,
+      hasUI: true,
+      sessionManager: { getSessionId: () => sessionId, getBranchView: () => [] },
+      ui: { setWidget: (_key: string, factory?: (host: typeof reactiveHost) => unknown) => { factory?.(reactiveHost) } }
+    }
+    PattyNotifier(pi)
+    await handlers.get('session_start')?.({}, modernContext)
+    sessionId = 'resumed'
+    await handlers.get('session_switch')?.({}, modernContext)
+    intervalCallbacks[0].fn()
+
+    expect(intervalCallbacks).toHaveLength(1)
+    expect(posted).toMatchObject([
+      { event: 'session_created', origin: { conversationId: 'initial' } },
+      { event: 'session_created', origin: { conversationId: 'resumed' } },
+      { event: 'alive', origin: { conversationId: 'resumed' } }
+    ])
+  })
+
   it('session_start without a transcript does not throw and opens no transcript bridge when the UI returns no TUI', async () => {
     const registered: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
