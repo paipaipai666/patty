@@ -44,6 +44,9 @@ function render() {
 describe('TerminalArea', () => {
   it('shows empty state when sessions.length === 0', () => {
     const { container } = render()
+    const logo = container.querySelector('img')
+    expect(logo?.getAttribute('src')).toBe('./patty-icon.svg')
+    expect(logo?.alt).toBe('')
     expect(container.querySelector('h2')?.textContent).toBe('Patty')
     expect(container.querySelector('p')?.textContent).toContain('Create a terminal')
   })

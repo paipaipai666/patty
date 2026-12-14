@@ -1,4 +1,4 @@
-import { Code24Regular, Add16Regular } from '@fluentui/react-icons'
+import { Add16Regular } from '@fluentui/react-icons'
 import { useSessionStore } from '../../store/sessionStore'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import { PaneTreeRoot } from '../Pane/PaneTree'
@@ -18,7 +18,7 @@ export function TerminalArea({ onNewTerminal }: { onNewTerminal?: () => void } =
     return (
       <div className={styles.emptyArea}>
         <div className={styles.emptyContent}>
-          <div className={styles.emptyLogo}><Code24Regular aria-hidden /></div>
+          <img src="./patty-icon.svg" width="64" height="64" alt="" />
           <h2 className={styles.emptyTitle}>Patty</h2>
           <p className={styles.emptyDesc}>Create a terminal or connect to a saved SSH host.</p>
           {onNewTerminal && <button type="button" data-terminal-entry className={styles.emptyAction} onClick={onNewTerminal}><Add16Regular aria-hidden />New terminal</button>}

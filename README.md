@@ -1,8 +1,11 @@
 <div align="center">
 
-![Patty logo](logo/patty-icon.svg)
-
-# Patty
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo/patty-lockup-dark.svg">
+    <img src="logo/patty-lockup.svg" alt="Patty" width="264">
+  </picture>
+</h1>
 
 A Windows terminal manager for local shells, SSH connections, and AI coding tools.
 

@@ -27,10 +27,6 @@
   padding: 24px;
   text-align: center;
 }
-.emptyLogo {
-  color: var(--text-muted);
-  font-size: 36px;
-}
 .emptyTitle {
   font-size: 20px;
   font-weight: 600;

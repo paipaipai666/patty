@@ -1,5 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64"><title>Patty</title><rect x="1" y="1" width="62" height="62" rx="14" fill="#6366f1"/><g transform="translate(4 4) scale(1.166666667)"><g fill="#f7f7fc">
-    <rect x="4" y="6" width="8" height="36" rx="2"/>
-    <path d="M22 8 38.2 22a2.65 2.65 0 0 1 0 4L22 40l-5-5.8L28.8 24 17 13.8Z"/>
-    <rect x="31" y="37" width="13" height="5" rx="1.5"/>
-  </g></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+  <title>Patty</title>
+  <path fill="#265EF2" d="M8 92V49A45 45 0 0 1 80 13L112 47 80 81A45 45 0 0 1 53 90H24Z"/>
+  <path fill="#FFF9EC" d="M30 72V47A25 25 0 0 1 70 27L75 30.75 99 32V62L75 63.25 70 67A25 25 0 0 1 55 72Z"/>
+  <circle fill="#0E1C38" cx="60" cy="45" r="7.5"/>
+  <path fill="#38B4FF" d="M8 120V92A40 40 0 0 1 48 52V80A40 40 0 0 1 8 120Z"/>
+  <path fill="#FF5425" d="M80 13 121.6 44.2A3.5 3.5 0 0 1 121.6 49.8L80 81Q76 72 75 63.25L96.667 47 75 30.75Q76 22 80 13Z"/>
+  <path fill="#FFA419" d="M80 13 121.6 44.2A3.5 3.5 0 0 1 123 47H96.667L75 30.75Q76 22 80 13Z"/>
+  <path fill="#FF5425" d="M52 120A18 18 0 0 1 70 102H104A18 18 0 0 1 86 120Z"/>
+</svg>
