@@ -21,6 +21,13 @@ describe('Patty icons', () => {
     expect(sizes).toEqual([16, 20, 24, 32, 40, 48, 64, 128, 256])
   })
 
+  it('uses the application icon for both NSIS executables', () => {
+    const { bundle } = JSON.parse(asset('src-tauri/tauri.conf.json').toString())
+    const icon = '../resources/icon.ico'
+    expect(bundle.icon).toContain(icon)
+    expect(bundle.windows.nsis).toMatchObject({ installerIcon: icon, uninstallerIcon: icon })
+  })
+
   it('uses the current vector mark on the splash screen', () => {
     expect(asset('src/renderer/public/patty-icon.svg').equals(asset('logo/patty-icon.svg'))).toBe(true)
     expect(asset('src/renderer/index.html').toString()).toContain('src="/patty-icon.svg"')

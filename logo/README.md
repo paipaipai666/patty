@@ -10,4 +10,6 @@ The puffin's head and wing form a P. Its beak and the orange cursor form the ter
 | [patty-lockup.svg](patty-lockup.svg) | Mark and lettering for light backgrounds |
 | [patty-lockup-dark.svg](patty-lockup-dark.svg) | Mark and lettering for dark backgrounds |
 
-Keep the SVG in `src/renderer/public/patty-icon.svg` identical to `patty-icon.svg`. Copy `patty-icon.ico` to `resources/icon.ico` for the application and installer and to `src/renderer/public/icon.ico` for the favicon. The small frames have pixel-aligned eyes and cursors.
+Keep `src/renderer/public/patty-icon.svg` identical to `patty-icon.svg`.
+
+The Windows application, installer and uninstaller share `resources/icon.ico`. The webview uses `src/renderer/public/icon.ico` as its favicon. Keep both copies identical to `patty-icon.ico` to preserve the pixel alignment of the eye and cursor at small sizes.

@@ -33,6 +33,8 @@
     },
     "windows": {
       "nsis": {
+        "installerIcon": "../resources/icon.ico",
+        "uninstallerIcon": "../resources/icon.ico",
         "installMode": "currentUser",
         "displayLanguageSelector": false
       }
