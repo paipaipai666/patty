@@ -3,8 +3,14 @@ import { createRoot } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
 
 
+type SelectionPoint = [number, number] | undefined
+type DrawSelection = (start: SelectionPoint, end: SelectionPoint, column: boolean) => void
+const selectionServices = vi.hoisted(() => [] as Array<{ handleSelectionChanged: ReturnType<typeof vi.fn<DrawSelection>> }>)
+
 vi.mock('@xterm/xterm', () => {
   class MockTerminal {
+    _core = { _renderService: { handleSelectionChanged: vi.fn<DrawSelection>() } }
+    constructor() { selectionServices.push(this._core._renderService) }
     options: Record<string, unknown> = {}
     cols = 80
     rows = 24
@@ -84,6 +90,7 @@ const canvasContext = vi.fn().mockImplementation((type: string) => type === 'web
 } : null)
 
 beforeEach(() => {
+  selectionServices.length = 0
   renderers.length = 0
   canvasContext.mockClear()
   HTMLCanvasElement.prototype.getContext = canvasContext
@@ -118,6 +125,49 @@ function render() {
 }
 
 describe('TerminalPane renderer lifetime', () => {
+  it('coalesces hidden selection redraws per pane and restores the last selection when shown', () => {
+    const a = render()
+    const b = render()
+    const [service, peer] = selectionServices
+    const draw = service.handleSelectionChanged
+    const drawPeer = peer.handleSelectionChanged
+    act(() => a.root.render(<TerminalPane session={session} visible={false} />))
+    service.handleSelectionChanged(undefined, undefined, false)
+    service.handleSelectionChanged([0, 1], [3, 2], false)
+    service.handleSelectionChanged([1, 4], [3, 7], true)
+    peer.handleSelectionChanged([0, 0], [4, 0], false)
+    expect.soft(drawPeer).toHaveBeenCalledOnce()
+    expect.soft(draw).not.toHaveBeenCalled()
+    act(() => a.root.render(<TerminalPane session={session} visible />))
+    expect.soft(draw).toHaveBeenCalledExactlyOnceWith([1, 4], [3, 7], true)
+    expect.soft(draw.mock.contexts[0]).toBe(service)
+    expect.soft(service.handleSelectionChanged).toBe(draw)
+    act(() => a.root.render(<TerminalPane session={session} visible={false} />))
+    service.handleSelectionChanged([2, 3], [5, 6], true)
+    service.handleSelectionChanged(undefined, undefined, false)
+    act(() => a.root.render(<TerminalPane session={session} visible />))
+    act(() => { a.root.unmount(); b.root.unmount() })
+    expect(draw).toHaveBeenCalledTimes(2)
+    expect(draw).toHaveBeenLastCalledWith(undefined, undefined, false)
+  })
+
+  it('discards pending redraws when a pane closes and preserves a subsequent override', () => {
+    const a = render()
+    const b = render()
+    const [service, peer] = selectionServices
+    const draw = service.handleSelectionChanged
+    act(() => {
+      a.root.render(<TerminalPane session={session} visible={false} />)
+      b.root.render(<TerminalPane session={session} visible={false} />)
+    })
+    service.handleSelectionChanged([0, 1], [3, 2], false)
+    const replacement = vi.fn()
+    peer.handleSelectionChanged = replacement
+    act(() => { a.root.unmount(); b.root.unmount() })
+    expect(draw).not.toHaveBeenCalled()
+    expect(service.handleSelectionChanged).toBe(draw)
+    expect(peer.handleSelectionChanged).toBe(replacement)
+  })
   it('stops blinking on hide, context replacement and unmount without changing settings', () => {
     const { root, container } = render()
     const pane = container.firstElementChild!

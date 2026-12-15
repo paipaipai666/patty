@@ -4,6 +4,23 @@ import { CanvasAddon } from '@xterm/addon-canvas'
 import { startWebglAtlasGuard } from './webglAtlasGuard'
 
 type WebglInternals = { _renderer?: { _cursorBlinkStateManager?: { dispose?(): void } } }
+type SelectionPoint = [number, number] | undefined
+type SelectionChange = [start: SelectionPoint, end: SelectionPoint, columnSelectMode: boolean]
+type SelectionRenderer = { handleSelectionChanged(...selection: SelectionChange): void }
+
+function deferSelectionRedraws(term: Terminal) {
+  const service = (term as unknown as { _core?: { _renderService?: SelectionRenderer } })._core?._renderService
+  if (typeof service?.handleSelectionChanged !== 'function') return
+  const draw = service.handleSelectionChanged
+  let pending: SelectionChange | undefined
+  const defer = (...selection: SelectionChange) => { pending = selection }
+  service.handleSelectionChanged = defer
+  return (replay: boolean) => {
+    if (service.handleSelectionChanged !== defer) return
+    service.handleSelectionChanged = draw
+    if (replay && pending) service.handleSelectionChanged(...pending)
+  }
+}
 
 let webglSupported: boolean | undefined
 let imageCanvasUsers = 0
@@ -48,6 +65,7 @@ export function createTerminalRenderer(term: Terminal, container: HTMLElement) {
   let webgl: WebglAddon | undefined
   let canvas: CanvasAddon | undefined
   let stopGuard: (() => void) | undefined
+  let resumeSelection: ReturnType<typeof deferSelectionRedraws>
   let lossTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
 
@@ -115,12 +133,21 @@ export function createTerminalRenderer(term: Terminal, container: HTMLElement) {
 
   return {
     setVisible(visible: boolean) {
-      if (visible) show()
-      else releaseWebgl()
+      if (disposed) return
+      if (!visible) {
+        resumeSelection ??= deferSelectionRedraws(term)
+        releaseWebgl()
+        return
+      }
+      show()
+      resumeSelection?.(true)
+      resumeSelection = undefined
     },
     dispose() {
       if (disposed) return
       disposed = true
+      resumeSelection?.(false)
+      resumeSelection = undefined
       container.removeEventListener('webglcontextlost', onContextLost, true)
       container.removeEventListener('webglcontextrestored', onContextRestored, true)
       if (--imageCanvasUsers === 0) {
