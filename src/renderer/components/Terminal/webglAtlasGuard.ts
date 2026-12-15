@@ -11,22 +11,36 @@ function readAtlas(addon: WebglAddon): AtlasInternals | undefined {
 }
 
 export function startWebglAtlasGuard(addon: WebglAddon, repair: () => void): () => void {
-  let frame = 0
-  let settleFrames = 0
-  const tick = () => {
-    frame = requestAnimationFrame(tick)
+  let frame: number | undefined
+  let stopped = false
+
+  const check = () => {
+    frame = undefined
     const atlas = readAtlas(addon)
-    if (!atlas) return
-    if (settleFrames > 0) {
-      settleFrames -= 1
-      if (settleFrames === 0) atlas._requestClearModel = false
-      return
+    if (stopped || !atlas?._requestClearModel) return
+    let remaining = REPAIR_SETTLE_FRAMES
+    const settle = () => {
+      frame = undefined
+      if (stopped || readAtlas(addon) !== atlas) return
+      if (--remaining > 0) frame = requestAnimationFrame(settle)
+      else atlas._requestClearModel = false
     }
-    if (atlas._requestClearModel) {
-      settleFrames = REPAIR_SETTLE_FRAMES
-      repair()
-    }
+    frame = requestAnimationFrame(settle)
+    repair()
   }
-  frame = requestAnimationFrame(tick)
-  return () => cancelAnimationFrame(frame)
+
+  const schedule = () => {
+    if (stopped) return
+    if (frame !== undefined) cancelAnimationFrame(frame)
+    frame = requestAnimationFrame(check)
+  }
+  const changed = addon.onChangeTextureAtlas(schedule)
+  const added = addon.onAddTextureAtlasCanvas(schedule)
+  if (readAtlas(addon)?._requestClearModel) schedule()
+  return () => {
+    stopped = true
+    changed.dispose()
+    added.dispose()
+    if (frame !== undefined) cancelAnimationFrame(frame)
+  }
 }

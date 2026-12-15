@@ -30,8 +30,19 @@ const tick = (count = 1) => {
 
 const makeAddon = (latched = false) => {
   const atlas = { _requestClearModel: latched }
-  const addon = { _renderer: { _charAtlas: atlas } } as unknown as WebglAddon
-  return { addon, atlas }
+  const listeners = { add: new Set<() => void>(), change: new Set<() => void>() }
+  const subscribe = (event: keyof typeof listeners) => (callback: () => void) => {
+    listeners[event].add(callback)
+    return { dispose: () => listeners[event].delete(callback) }
+  }
+  const renderer = { _charAtlas: atlas }
+  const addon = {
+    _renderer: renderer,
+    onAddTextureAtlasCanvas: subscribe('add'),
+    onChangeTextureAtlas: subscribe('change')
+  } as unknown as WebglAddon
+  const emit = (event: keyof typeof listeners) => listeners[event].forEach(listener => listener())
+  return { addon, atlas, renderer, emit, listeners }
 }
 
 describe('startWebglAtlasGuard', () => {
@@ -56,6 +67,69 @@ describe('startWebglAtlasGuard', () => {
     expect(repair).toHaveBeenCalledTimes(1)
   })
 
+  it('sleeps between events and coalesces the two page additions of a merge', () => {
+    stubFrames()
+    const { addon, atlas, emit } = makeAddon()
+    const repair = vi.fn()
+    const stop = startWebglAtlasGuard(addon, repair)
+    expect(frames).toHaveLength(0)
+    emit('add')
+    tick()
+    expect(frames).toHaveLength(0)
+    expect(repair).not.toHaveBeenCalled()
+    atlas._requestClearModel = true
+    emit('add')
+    emit('add')
+    expect(frames).toHaveLength(1)
+    tick(3)
+    expect(repair).toHaveBeenCalledOnce()
+    expect(atlas._requestClearModel).toBe(false)
+    expect(frames).toHaveLength(0)
+    stop()
+  })
+
+  it('redraws every renderer sharing a merged atlas and handles a second merge during repair', () => {
+    stubFrames()
+    const a = makeAddon()
+    const b = makeAddon()
+    b.renderer._charAtlas = a.atlas
+    const first = vi.fn(), second = vi.fn()
+    const stopA = startWebglAtlasGuard(a.addon, first)
+    const stopB = startWebglAtlasGuard(b.addon, second)
+    a.atlas._requestClearModel = true
+    a.emit('add')
+    b.emit('add')
+    tick(2)
+    a.emit('add')
+    b.emit('add')
+    tick()
+    expect(first).toHaveBeenCalledTimes(2)
+    expect(second).toHaveBeenCalledTimes(2)
+    expect(a.atlas._requestClearModel).toBe(true)
+    tick(2)
+    expect(a.atlas._requestClearModel).toBe(false)
+    expect(frames).toHaveLength(0)
+    stopA()
+    stopB()
+  })
+
+  it('reads the replacement after the change event and never clears it for an old repair', () => {
+    stubFrames()
+    const { addon, renderer, emit, listeners } = makeAddon(true)
+    const repair = vi.fn()
+    const stop = startWebglAtlasGuard(addon, repair)
+    tick()
+    emit('change')
+    renderer._charAtlas = { _requestClearModel: true }
+    tick(2)
+    expect(repair).toHaveBeenCalledTimes(2)
+    expect(renderer._charAtlas._requestClearModel).toBe(true)
+    stop()
+    expect(listeners.add.size + listeners.change.size).toBe(0)
+    emit('add')
+    expect(frames).toHaveLength(0)
+  })
+
   it('leaves an incremental atlas alone', () => {
     stubFrames()
     const { addon } = makeAddon(false)
@@ -68,8 +142,9 @@ describe('startWebglAtlasGuard', () => {
 
   it('ignores an addon without an atlas', () => {
     stubFrames()
+    const { addon } = makeAddon()
     const repair = vi.fn()
-    startWebglAtlasGuard({} as unknown as WebglAddon, repair)
+    startWebglAtlasGuard({ ...addon, _renderer: undefined } as unknown as WebglAddon, repair)
 
     tick(5)
     expect(repair).not.toHaveBeenCalled()

@@ -33,6 +33,8 @@ vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class { dispose() {} }
 const renderers = vi.hoisted(() => [] as Array<{ stop: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }>)
 vi.mock('@xterm/addon-webgl', () => ({ WebglAddon: class {
   stop = vi.fn()
+  onAddTextureAtlasCanvas = () => ({ dispose: vi.fn() })
+  onChangeTextureAtlas = () => ({ dispose: vi.fn() })
   dispose = vi.fn()
   _renderer = { _cursorBlinkStateManager: { dispose: this.stop } }
   constructor() { renderers.push(this) }

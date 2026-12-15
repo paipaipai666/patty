@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import ts from 'typescript'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -26,10 +27,14 @@ const assetPaths = {
   '/addon-webgl.js': 'node_modules/@xterm/addon-webgl/lib/addon-webgl.js'
 }
 
+const guardSource = ts.transpileModule(readFileSync('src/renderer/components/Terminal/webglAtlasGuard.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+}).outputText
+
 const probePage = `<!doctype html><html><head><meta charset="utf-8">
 <link rel="stylesheet" href="/xterm.css">
-<style>html,body{margin:0;background:#0b0b0f}#pane{padding:8px}</style>
-</head><body><div id="pane"></div>
+<style>html,body{margin:0;background:#0b0b0f}#panes{padding:8px;width:max-content}</style>
+</head><body><div id="panes"><div id="pane"></div><div id="peer"></div></div>
 <script src="/xterm.js"></script>
 <script src="/addon-webgl.js"></script>
 <script>
@@ -42,22 +47,19 @@ const guardMode = '${GUARD_MODE}'
 const repairEnabled = ${REPAIR_ENABLED ? 'true' : 'false'}
 const mergeThreshold = Math.max(4, atlas.constructor.maxAtlasPages || 16)
 if (guardMode === 'legacy') setInterval(() => { if (atlas.pages.length >= ${ATLAS_PAGE_SOFT_LIMIT}) addon.clearTextureAtlas() }, ${ATLAS_CHECK_INTERVAL_MS})
-let settleFrames = 0
+const peer = new Terminal({ cols: 88, rows: 3, fontSize: 13, fontFamily: 'Consolas, monospace', theme: { background: '#101014', foreground: '#e6e6e6' } })
+peer.open(document.getElementById('peer'))
+const peerAddon = new window.WebglAddon.WebglAddon()
+peer.loadAddon(peerAddon)
+const shared = peerAddon._renderer._charAtlas === atlas
+const exports = {}
+${guardSource}
 let repairs = 0
-const guard = () => {
-  requestAnimationFrame(guard)
-  if (settleFrames > 0) {
-    settleFrames -= 1
-    if (settleFrames === 0) atlas._requestClearModel = false
-    return
-  }
-  if (atlas.beginFrame() && repairEnabled) {
-    settleFrames = 2
-    repairs += 1
-    term.refresh(0, term.rows - 1)
-  }
+let peerRepairs = 0
+if (guardMode === 'production' && repairEnabled) {
+  exports.startWebglAtlasGuard(addon, () => { repairs++; term.refresh(0, term.rows - 1) })
+  exports.startWebglAtlasGuard(peerAddon, () => { peerRepairs++; peer.refresh(0, peer.rows - 1) })
 }
-requestAnimationFrame(guard)
 let codePoint = 0x4e00
 const filler = ['あいうえおかきくけこさしすせそたちつてとなにぬねの漢字日本語端末表示確認abcXYZ0123', '█▓▒░▀▄▌▐│─┼├┤┬┴┌┐└┘╔╗╚╝║═╠╣╦╩╬αβγδεζηθικλμνξοπρστυφχψω', '😀😁😂🤣😃😄😅😆😉😊😋😎😍😘🥰😗😙😚🙂🤗🤔😐😑😶🙄😏😣😥😮']
 const random = n => Math.floor(Math.random() * n)
@@ -71,8 +73,9 @@ const freshLine = width => {
   return text
 }
 window.probe = {
-  stats() { return { pages: atlas.pages.length, latched: atlas.beginFrame(), threshold: mergeThreshold, repairs, widths: atlas.pages.map(page => page.canvas.width) } },
+  stats() { return { pages: atlas.pages.length, latched: atlas.beginFrame(), threshold: mergeThreshold, repairs, peerRepairs, shared, widths: atlas.pages.map(page => page.canvas.width) } },
   async setup() {
+    await new Promise(resolve => peer.write('Shared terminal 你好 ● ▓ 中日文 abcXYZ', resolve))
     const lines = Array.from({ length: 24 }, () => freshLine(88))
     await new Promise(resolve => term.write('\\x1b[0m\\x1b[H' + lines.map((line, row) => '\\x1b[3' + (row % 7 + 1) + 'm' + line).join('\\r\\n') + '\\x1b[0m', resolve))
     await new Promise(resolve => requestAnimationFrame(resolve))
@@ -84,7 +87,7 @@ window.probe = {
     await new Promise(resolve => requestAnimationFrame(resolve))
     return window.probe.stats()
   },
-  refresh() { term.refresh(0, term.rows - 1) }
+  refresh() { term.refresh(0, term.rows - 1); peer.refresh(0, peer.rows - 1) }
 }
 window.__probeReady = true
 </script></body></html>`
@@ -136,7 +139,7 @@ try {
   await cdp.waitFor('window.__probeReady === true && window.probe', 15000)
 
   const capture = async () => {
-    const clip = await cdp.evaluate(`(() => { const rect = document.querySelector('.xterm-screen').getBoundingClientRect(); return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 } })()`)
+    const clip = await cdp.evaluate(`(() => { const rect = document.querySelector('#panes').getBoundingClientRect(); return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 } })()`)
     return (await cdp.send('Page.captureScreenshot', { format: 'png', clip })).data
   }
   const compare = (first, second) => cdp.evaluate(`(async () => {
@@ -173,6 +176,7 @@ try {
     }
     let feeds = 0
     let stats = await cdp.evaluate('window.probe.setup()')
+    assert.equal(stats.shared, true, 'terminals must share the same texture atlas')
     let previousPages = stats.pages
     while (feeds < MAX_FEEDS) {
       stats = await cdp.evaluate('window.probe.feed()')
@@ -200,6 +204,7 @@ try {
       wide: stats.widths.some(width => width > 512),
       latched: settled.latched,
       repairs: settled.repairs,
+      peerRepairs: settled.peerRepairs,
       ...delta
     })
     if (process.env.PATTY_ATLAS_DEBUG) console.log('merge observed', JSON.stringify(observed[observed.length - 1]))
@@ -212,7 +217,7 @@ try {
     )
     console.log(`atlas stayed below the ${tail.threshold}-page merge gate (${tail.pages} pages) across ${MERGE_ATTEMPTS} attempts of ${MAX_FEEDS} feeds`)
   } else {
-    const latched = observed.filter(entry => entry.latched || entry.repairs < 1)
+    const latched = observed.filter(entry => entry.latched || entry.repairs < 1 || entry.peerRepairs < 1)
     assert.deepEqual(
       latched,
       [],
@@ -228,6 +233,12 @@ try {
   }
 } finally {
   cdp?.close()
-  browser.kill()
+  if (browser.exitCode === null && browser.signalCode === null) {
+    await new Promise(resolve => {
+      browser.once('exit', resolve)
+      browser.kill()
+    })
+  }
   server.close()
+  rmSync(profile, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 })
 }
