@@ -90,20 +90,24 @@ export function SshSettingsPanel() {
     setImporting(true)
     try {
       const result = await window.terminalAPI.sshConfigImport()
-      const drafts = result.profiles ?? []
-      const added = drafts
-        .filter(
-          (d) =>
-            !profiles.some(
-              (p) => p.name === d.name || (p.host === d.host && (p.user ?? '') === (d.user ?? ''))
-            )
-        )
-        .map((d) => ({ ...d, id: crypto.randomUUID() }))
+      if (!result.success) throw new Error(result.error ?? 'Could not read ~/.ssh/config')
+      const current = useSettingsStore.getState().settings.sshProfiles
+      const names = new Set(current.map(profile => profile.name))
+      const added: SshProfile[] = []
+      for (const draft of result.profiles) {
+        if (names.has(draft.name)) continue
+        names.add(draft.name)
+        added.push({ ...draft, id: crypto.randomUUID() })
+      }
       if (added.length > 0) {
-        void updateSetting('sshProfiles', [...profiles, ...added])
-        toast(`Imported ${added.length} profile(s)`)
+        const saved = await updateSetting('sshProfiles', [...current, ...added])
+        if (!saved) throw new Error('Could not save SSH profiles')
+        toast(`Imported ${added.length} profile(s)`, 'info')
       } else {
-        toast('No new hosts found in ~/.ssh/config')
+        toast('No new hosts found in ~/.ssh/config', 'info')
+      }
+      if (result.skipped?.length) {
+        toast(`Skipped SSH directives (${result.skipped.join(', ')}). Review imported profiles before connecting.`)
       }
     } catch (err) {
       toast(`SSH config import failed: ${err instanceof Error ? err.message : String(err)}`)

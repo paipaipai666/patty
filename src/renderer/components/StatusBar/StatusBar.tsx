@@ -1,5 +1,6 @@
 import { useSessionStore } from '../../store/sessionStore'
 import { SHELL_LABELS } from '../../../shared/settingsTypes'
+import { sessionShell } from '../../utils/sessionPresentation'
 import styles from './StatusBar.module.css'
 
 function formatCwd(cwd: string): string {
@@ -68,7 +69,7 @@ export function StatusBar({ metricsOpen = false, onToggleMetrics, sshMonitorOpen
           <span className={styles.sessionName} title={activeSession.title}>{activeSession.title}</span>
         </span>
         <span className={styles.separator}>│</span>
-        <span className={styles.item}>{SHELL_LABELS[activeSession.shell] || activeSession.shell}</span>
+        <span className={styles.item}>{SHELL_LABELS[sessionShell(activeSession)] || activeSession.shell}</span>
         <span className={styles.separator}>│</span>
         <span className={`${styles.item} ${styles.cwd}`} title={activeSession.cwd}>
           {activeSession.shell === 'ssh' && activeSession.ssh

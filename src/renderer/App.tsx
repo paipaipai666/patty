@@ -102,6 +102,16 @@ export default function App() {
   const [sshAuthQueue, setSshAuthQueue] = useState<Array<{ id: string; info: SshAuthRequest }>>([])
   const [sshHostkeyQueue, setSshHostkeyQueue] = useState<Array<{ id: string; info: SshHostkeyRequest }>>([])
 
+  const pendingSshPrompt = sshAuthQueue.length > 0 || sshHostkeyQueue.length > 0
+  const sessions = useSessionStore(state => pendingSshPrompt ? state.sessions : null)
+  useEffect(() => {
+    if (!sessions) return
+    const targets = new Set(sessions.filter(item => item.shell === 'ssh').map(item => item.id))
+    const active = (request: { id: string }) => targets.has(request.id)
+    if (!sshAuthQueue.every(active)) setSshAuthQueue(queue => queue.filter(active))
+    if (!sshHostkeyQueue.every(active)) setSshHostkeyQueue(queue => queue.filter(active))
+  }, [sessions, sshAuthQueue, sshHostkeyQueue])
+
   useEffect(() => {
     const api = window.terminalAPI
     const unAuth = api.onSshAuth?.((id, info) => setSshAuthQueue((q) => [...q, { id, info }]))
@@ -162,20 +172,12 @@ export default function App() {
 
 
   useEffect(() => {
-    configureDirtyScheduler(() => {
-      const sessionState = buildSessionPersistedState()
-      if (!useSessionStore.getState().loaded) return null
-      const wsState = useWorkspaceStore.getState().toPersisted()
-      return {
-        ...sessionState,
-        ...wsState
-      }
-    })
-  }, [])
-
-
-  useEffect(() => {
     let cancelled = false
+    let restored = false
+    configureDirtyScheduler(() => {
+      if (!restored) throw new Error('The saved workspace could not be restored')
+      return { ...buildSessionPersistedState(), ...useWorkspaceStore.getState().toPersisted() }
+    })
     if (perfEnabled) perfMark('renderer:state-load-start')
     loadState().then((persisted) => {
       if (perfEnabled) perfMark('renderer:state-loaded')
@@ -192,6 +194,7 @@ export default function App() {
       if (perfEnabled) perfMeasure('renderer:normalize-workspaces', 'renderer:normalize-workspaces-start')
       if (perfEnabled) perfMark('renderer:load-workspace-start')
       useWorkspaceStore.getState().loadFromPersisted(workspaces, activeWorkspaceId)
+      restored = true
       if (perfEnabled) perfMeasure('renderer:load-workspace', 'renderer:load-workspace-start')
       if (perfEnabled) perfMeasure('renderer:state-load', 'renderer:state-load-start')
     })

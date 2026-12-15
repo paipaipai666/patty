@@ -162,6 +162,45 @@ fn corrupt_state_file_yields_defaults() {
 }
 
 #[test]
+fn damaged_layout_cannot_be_overwritten_by_an_empty_workspace() {
+    let (dir, _g) = fresh_dir("protect_layout");
+    let path = dir.join("state.json");
+    for contents in [
+        "{not json",
+        "null",
+        r#"{"sessions":"lost"}"#,
+        r#"{"sessions":[],"workspaces":[{}]}"#,
+        r#"{"sessions":[null]}"#,
+        r#"{"sessions":[{"id":""}]}"#,
+        r#"{"sessions":[{"id":"s1"},{"id":"s1"}]}"#,
+        r#"{"sessions":[],"collections":[{"name":"lost"}]}"#,
+    ] {
+        fs::write(&path, contents).unwrap();
+        assert!(patty::store::try_load_state().is_err(), "{contents}");
+        assert!(patty::store::save_state(&patty::store::default_state()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    }
+}
+
+#[test]
+fn legacy_layout_can_be_loaded_and_intentionally_cleared() {
+    let (dir, _g) = fresh_dir("legacy_clear");
+    let legacy = serde_json::json!({
+        "sessions": [{"id": "s1"}],
+        "paneTree": {"type":"leaf", "id":"p1", "sessionId":"s1"},
+        "focusedPaneId": "p1"
+    });
+    fs::write(dir.join("state.json"), legacy.to_string()).unwrap();
+    let loaded = patty::store::try_load_state().unwrap();
+    assert_eq!(loaded["sessions"], legacy["sessions"]);
+    assert_eq!(loaded["paneTree"], legacy["paneTree"]);
+    assert_eq!(loaded["collections"], serde_json::json!([]));
+    let cleared = patty::store::default_state();
+    patty::store::save_state(&cleared).unwrap();
+    assert_eq!(patty::store::try_load_state().unwrap(), cleared);
+}
+
+#[test]
 fn corrupt_settings_file_yields_defaults() {
     let (dir, _g) = fresh_dir("corrupt_settings");
 

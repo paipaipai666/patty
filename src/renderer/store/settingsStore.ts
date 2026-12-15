@@ -17,7 +17,20 @@ function cacheBootTheme(theme: string, customThemes: AppSettings['customThemes']
   }
 }
 
-interface SettingsStore {
+type SettingValue = AppSettings[keyof AppSettings]
+const writes = new Map<keyof AppSettings, Promise<{ saved: boolean; value: SettingValue }>>()
+
+function applySetting(key: keyof AppSettings, settings: AppSettings) {
+  if (key === 'theme' || key === 'customThemes') {
+    applyTheme(settings.theme, settings.customThemes)
+    cacheBootTheme(settings.theme, settings.customThemes)
+  }
+  if (key === 'fontFamily' || key === 'fontSize') {
+    applyFontSettings(settings.fontFamily, settings.fontSize)
+  }
+}
+
+export interface SettingsStore {
   settings: AppSettings
   loaded: boolean
   settingsOpen: boolean
@@ -25,7 +38,7 @@ interface SettingsStore {
   settingsCategory: string | null
 
   init: () => Promise<void>
-  updateSetting: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => Promise<void>
+  updateSetting: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => Promise<boolean>
   openSettings: (category?: string) => void
   closeSettings: () => void
 }
@@ -52,31 +65,31 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   updateSetting: async (key, value) => {
     const prev = get().settings
     const next = { ...prev, [key]: value }
+    const write = async (lastSaved: SettingValue) => {
+      try {
+        await window.terminalAPI.settingsSet(key, value)
+        return { saved: true, value }
+      } catch (err) {
+        console.error('Failed to save setting:', err)
+        return { saved: false, value: lastSaved }
+      }
+    }
+    const previous = writes.get(key)
+    const pending = previous ? previous.then(result => write(result.value)) : write(prev[key])
+    writes.set(key, pending)
     set({ settings: next })
+    applySetting(key, next)
 
-    if (key === 'theme' || key === 'customThemes') {
-      const theme = key === 'theme' ? (value as string) : prev.theme
-      const customs = key === 'customThemes' ? (value as AppSettings['customThemes']) : prev.customThemes
-      applyTheme(theme, customs)
-      cacheBootTheme(theme, customs)
+    const result = await pending
+    if (writes.get(key) === pending) {
+      writes.delete(key)
+      if (!result.saved) {
+        const restored = { ...get().settings, [key]: result.value }
+        set({ settings: restored })
+        applySetting(key, restored)
+      }
     }
-    if (key === 'fontFamily' || key === 'fontSize') {
-      applyFontSettings(
-        key === 'fontFamily' ? (value as string) : prev.fontFamily,
-        key === 'fontSize' ? (value as number) : prev.fontSize
-      )
-    }
-
-    try {
-      await window.terminalAPI.settingsSet(key, value)
-    } catch (err) {
-      console.error('Failed to save setting:', err)
-      set({ settings: prev })
-
-      applyTheme(prev.theme, prev.customThemes)
-      cacheBootTheme(prev.theme, prev.customThemes)
-      applyFontSettings(prev.fontFamily, prev.fontSize)
-    }
+    return result.saved
   },
 
   openSettings: (category) => set({ settingsOpen: true, settingsCategory: category ?? null }),

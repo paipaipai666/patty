@@ -2,8 +2,9 @@ import { create } from 'zustand'
 import { activityFromStatus, type AgentActivity, type AgentType, type AgentStates, type AgentUpdate } from '../../shared/agentTypes'
 import { programSession, type ProgramBatch, type ProgramStates, type ProgramUpdate } from '../../shared/programTypes'
 import type { PersistedState, SessionColor, Collection } from '../../shared/stateTypes'
-import type { ShellType, SshTarget } from '../../shared/settingsTypes'
+import type { ResolvedShell, ShellType, SshTarget } from '../../shared/settingsTypes'
 import { markDirty } from './dirtyScheduler'
+import { toast } from './toastStore'
 
 export type { Collection }
 
@@ -13,6 +14,7 @@ export interface TerminalSession {
   color: SessionColor
   cwd: string
   shell: ShellType
+  resolvedShell?: ResolvedShell
   pid: number
   createdAt: number
   collectionId: string | null
@@ -60,7 +62,7 @@ interface SessionStore {
   setActive: (id: string) => void
   renameSession: (id: string, title: string) => void
   setColor: (id: string, color: SessionColor) => void
-  updatePid: (id: string, pid: number) => void
+  updatePid: (id: string, pid: number, resolvedShell?: ResolvedShell) => void
   updateCwd: (id: string, cwd: string) => void
   moveSessionToCollection: (sessionId: string, collectionId: string | null) => void
 
@@ -146,14 +148,19 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         }
       })
       unsubscribePrograms = programs.unsubscribe
-      await Promise.all([listener.ready, programs.ready])
+      const subscriptions = await Promise.allSettled([listener.ready, programs.ready])
       if (cancelled) return null
       const state = await window.terminalAPI.stateLoad()
       if (cancelled) return null
-      const [snapshot, programSnapshot] = await Promise.all([
+      const [agents, programData] = await Promise.allSettled([
         window.terminalAPI.agentStateSnapshot(), window.terminalAPI.programStateSnapshot()
       ])
       if (cancelled) return null
+      if ([...subscriptions, agents, programData].some(result => result.status === 'rejected')) {
+        toast('Some terminal activity may be unavailable. Your workspace was restored.')
+      }
+      const snapshot = agents.status === 'fulfilled' ? agents.value : { revision: 0, agents: [] }
+      const programSnapshot = programData.status === 'fulfilled' ? programData.value : { revision: 0, programs: [] }
       const updates = new Map(snapshot.agents.map((update) => [update.paneId, update]))
       for (const update of pendingUpdates.values()) {
         if (update.revision > snapshot.revision && update.revision > (updates.get(update.paneId)?.revision ?? 0)) updates.set(update.paneId, update)
@@ -174,7 +181,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           revisions.set(session.id, update.revision)
           if (update.agent) activities.set(session.id, activityFromStatus(update.agent.status))
         }
-        return { ...session, createdAt: session.createdAt ?? Date.now(), pid: 0, aiType: update?.agent?.aiType ?? null }
+        return { ...session, createdAt: session.createdAt ?? Date.now(), pid: 0, resolvedShell: undefined, aiType: update?.agent?.aiType ?? null }
       })
       set({
         sessions, collections: state.collections, activeSessionId: state.activeSessionId,
@@ -190,6 +197,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (!cancelled) {
         cleanup()
         console.error('Failed to load state:', err)
+        toast('Could not restore your workspace. Saving is disabled to protect the previous layout.')
         set({ loaded: true })
       }
       return null
@@ -281,9 +289,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     markDirty()
   },
 
-  updatePid: (id: string, pid: number) => {
+  updatePid: (id: string, pid: number, resolvedShell?: ResolvedShell) => {
     set((state) => ({
-      sessions: state.sessions.map((s) => (s.id === id ? { ...s, pid } : s))
+      sessions: state.sessions.map((s) => (s.id === id ? { ...s, pid, resolvedShell } : s))
     }))
   },
 
@@ -498,7 +506,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 export function buildSessionPersistedState(): Pick<PersistedState, 'sessions' | 'collections' | 'activeSessionId' | 'sidebarVisible' | 'sidebarWidth'> {
   const state = useSessionStore.getState()
   return {
-    sessions: state.sessions.map(({ pid, aiType, ...rest }) => rest),
+    sessions: state.sessions.map(({ pid, aiType, resolvedShell, ...rest }) => rest),
     collections: state.collections,
     activeSessionId: state.activeSessionId,
     sidebarVisible: state.sidebarVisible,

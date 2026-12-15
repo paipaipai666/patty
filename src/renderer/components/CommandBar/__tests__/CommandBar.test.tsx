@@ -43,7 +43,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   workspaceState.focusedSessionId = 's1'
   sessionState.sessions = [{
-    id: 's1', title: 'prod', shell: 'ssh', cwd: '', pid: 0, color: 'blue',
+    id: 's1', title: 'prod', shell: 'ssh', cwd: '', pid: 42, color: 'blue',
     ssh: { host: '10.0.0.5', user: 'deploy' }
   }]
 })
@@ -82,6 +82,55 @@ function keydown(input: HTMLInputElement, key: string) {
 }
 
 describe('CommandBar', () => {
+  it('isolates drafts and history browsing when switching SSH sessions', () => {
+    sessionState.sessions.push({ id: 's2', shell: 'ssh', pid: 42, ssh: { host: 'beta.example' } })
+    const { root, container } = render()
+    const switchTo = (id: string) => {
+      workspaceState.focusedSessionId = id
+      act(() => root.render(<CommandBar />))
+      return inputOf(container)
+    }
+    typeValue(inputOf(container), 'echo alpha')
+    const beta = switchTo('s2')
+    expect(beta.value).toBe('')
+    keydown(beta, 'Enter')
+    expect(mockWrite).not.toHaveBeenCalled()
+    typeValue(beta, 'echo beta')
+    keydown(beta, 'Enter')
+    expect(mockWrite).toHaveBeenCalledWith('s2', 'echo beta\r')
+    const alpha = switchTo('s1')
+    expect(alpha.value).toBe('echo alpha')
+    keydown(alpha, 'ArrowUp')
+    expect(switchTo('s2').value).toBe('')
+    keydown(switchTo('s1'), 'ArrowDown')
+    expect(inputOf(container).value).toBe('echo alpha')
+  })
+
+  it('drops the old draft when a session id is rebound to another destination', () => {
+    const { container, root } = render()
+    typeValue(inputOf(container), 'echo alpha')
+    sessionState.sessions = [{ ...sessionState.sessions[0], ssh: { host: 'beta.example', user: 'deploy' } }]
+    act(() => root.render(<CommandBar />))
+    const beta = inputOf(container)
+    expect(beta.placeholder).toContain('deploy@beta.example')
+    keydown(beta, 'Enter')
+    expect(mockWrite).not.toHaveBeenCalled()
+    expect(beta.value).toBe('')
+  })
+
+  it('does not submit a stale command after a focus change or disconnection', () => {
+    const { container } = render()
+    const input = inputOf(container)
+    typeValue(input, 'echo alpha')
+    workspaceState.focusedSessionId = 's2'
+    keydown(input, 'Enter')
+    workspaceState.focusedSessionId = 's1'
+    sessionState.sessions[0].pid = 0
+    keydown(input, 'Enter')
+    expect(mockWrite).not.toHaveBeenCalled()
+    expect(input.value).toBe('echo alpha')
+  })
+
   it('does not send or navigate history during IME composition', () => {
     localStorage.setItem('patty-cmd-history', JSON.stringify(['previous']))
     const { container } = render()

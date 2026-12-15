@@ -10,6 +10,7 @@ extern "system" {
     fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn FreeLibrary(module: *mut c_void) -> i32;
+    fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
 }
 
 fn runtime_directory(executable: &Path, resources: Option<&Path>) -> Result<PathBuf, String> {
@@ -53,6 +54,9 @@ fn load(directory: &Path) -> Result<(), String> {
 pub(crate) fn ensure() -> Result<(), String> {
     static LOADED: OnceLock<Result<(), String>> = OnceLock::new();
     LOADED.get_or_init(|| {
+        if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+            eprintln!("[pty] Could not restore Ctrl+C handling: {}", std::io::Error::last_os_error());
+        }
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         let resources = crate::pty::resource_dir();
         let resources = (!resources.as_os_str().is_empty()).then_some(resources.as_path());

@@ -1,4 +1,5 @@
 import { SHELL_LABELS } from '../../../shared/settingsTypes'
+import { sessionShell } from '../../utils/sessionPresentation'
 import type { Collection, TerminalSession } from '../../store/sessionStore'
 import { AGENT_LABELS, type AgentStates, type AgentStatus } from '../../../shared/agentTypes'
 import { effectiveActivity, type ProgramStates } from '../../../shared/programTypes'
@@ -83,8 +84,8 @@ export function searchSessions({
     const text = normalize([
       session.title,
       session.cwd,
-      session.shell,
-      SHELL_LABELS[session.shell],
+      sessionShell(session),
+      SHELL_LABELS[sessionShell(session)],
       session.aiType ? AGENT_LABELS[session.aiType] : '',
       session.ssh?.host ?? '',
       session.ssh?.user ?? '',

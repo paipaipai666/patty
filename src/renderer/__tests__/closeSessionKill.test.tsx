@@ -4,11 +4,7 @@ import { act } from 'react-dom/test-utils'
 
 
 
-vi.mock('../store/dirtyScheduler', () => ({
-  configureDirtyScheduler: vi.fn(),
-  markDirty: vi.fn(),
-  flushNow: vi.fn()
-}))
+import { flushNow } from '../store/dirtyScheduler'
 
 vi.mock('../store/settingsStore', () => {
   const state = {
@@ -74,6 +70,7 @@ beforeEach(() => {
 
   const terminalAPIStub = {
     kill,
+    stateSave: vi.fn().mockResolvedValue(undefined),
     stateLoad: vi.fn().mockResolvedValue({
       sessions: [
         { id: 's1', title: 'T', color: 'blue', cwd: '', shell: 'powershell', createdAt: 1, collectionId: null }
@@ -107,8 +104,34 @@ beforeEach(() => {
   })
 })
 
-afterEach(() => {
-  for (const r of roots) r.unmount()
+afterEach(async () => {
+  for (const r of roots) act(() => r.unmount())
+  await flushNow().catch(() => undefined)
+})
+
+describe('workspace recovery at the save boundary', () => {
+  it('protects the previous layout even if a user edits after a failed read', async () => {
+    vi.mocked(window.terminalAPI.stateLoad).mockRejectedValueOnce(new Error('unreadable'))
+    const root = createRoot(document.createElement('div'))
+    roots.push(root)
+    await act(async () => root.render(<App />))
+    act(() => useSessionStore.getState().toggleSidebar())
+    await expect(flushNow()).rejects.toThrow()
+    expect(window.terminalAPI.stateSave).not.toHaveBeenCalled()
+  })
+
+  it('restores the layout after snapshot failure and allows intentionally closing the last session', async () => {
+    vi.mocked(window.terminalAPI.programStateSnapshot).mockRejectedValueOnce(new Error('offline'))
+    const root = createRoot(document.createElement('div'))
+    roots.push(root)
+    await act(async () => root.render(<App />))
+    expect(useSessionStore.getState().activeSessionId).toBe('s1')
+    await flushNow()
+    expect(window.terminalAPI.stateSave).not.toHaveBeenCalled()
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', ctrlKey: true, bubbles: true })) })
+    await flushNow()
+    expect(window.terminalAPI.stateSave).toHaveBeenCalledWith(expect.objectContaining({ sessions: [], workspaces: [] }))
+  })
 })
 
 describe('close-session kill ownership (REVIEW P1-6)', () => {

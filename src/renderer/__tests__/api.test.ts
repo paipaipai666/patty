@@ -3,8 +3,9 @@ import type { PersistedState } from '../../shared/stateTypes'
 import type { AgentUpdate } from '../../shared/agentTypes'
 import type { ProgramBatch } from '../../shared/programTypes'
 
-const { closeMock, flushNowMock, invokeMock, listenMock } = vi.hoisted(() => ({
+const { closeMock, onCloseRequestedMock, flushNowMock, invokeMock, listenMock } = vi.hoisted(() => ({
   closeMock: vi.fn(),
+  onCloseRequestedMock: vi.fn(),
   flushNowMock: vi.fn(),
   invokeMock: vi.fn(),
   listenMock: vi.fn()
@@ -16,12 +17,12 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }))
 
 vi.mock('@tauri-apps/api/window', () => ({
-  getCurrentWindow: () => ({ close: closeMock })
+  getCurrentWindow: () => ({ destroy: closeMock, onCloseRequested: onCloseRequestedMock })
 }))
 
 vi.mock('../store/dirtyScheduler', () => ({ flushNow: flushNowMock }))
 
-const { terminalAPI } = await import('../api')
+const { terminalAPI, installWindowCloseGuard } = await import('../api')
 
 const state: PersistedState = {
   sessions: [],
@@ -108,6 +109,20 @@ describe('agent state IPC', () => {
 })
 
 describe('windowClose', () => {
+  it('routes Windows close requests through the same save guard', async () => {
+    onCloseRequestedMock.mockResolvedValueOnce(vi.fn())
+    await installWindowCloseGuard()
+    const request = onCloseRequestedMock.mock.calls[0][0]
+    const preventDefault = vi.fn()
+    window.confirm = vi.fn(() => false)
+    flushNowMock.mockRejectedValueOnce(new Error('disk full'))
+    await request({ preventDefault })
+    expect(preventDefault).toHaveBeenCalled()
+    expect(closeMock).not.toHaveBeenCalled()
+    await request({ preventDefault })
+    expect(closeMock).toHaveBeenCalledOnce()
+  })
+
   it('flushes pending state before closing the window', async () => {
     let flushFinished = false
     flushNowMock.mockImplementation(async () => {
@@ -127,15 +142,15 @@ describe('windowClose', () => {
     expect(flushPendingAtClose).toBe(false)
   })
 
-  it('closes the window when the flush rejects', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  it('blocks window close on a save failure unless the user explicitly discards changes', async () => {
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+    window.confirm = confirm
     flushNowMock.mockRejectedValue(new Error('save failed'))
-
     await terminalAPI.windowClose()
-
-    expect(closeMock).toHaveBeenCalledTimes(1)
-    expect(errorSpy).toHaveBeenCalled()
-    errorSpy.mockRestore()
+    expect(closeMock).not.toHaveBeenCalled()
+    await terminalAPI.windowClose()
+    expect(closeMock).toHaveBeenCalledOnce()
+    expect(confirm).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -160,13 +175,8 @@ describe('stateSave', () => {
     expect(saved).toBe(true)
   })
 
-  it('swallows invoke failures', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  it('reports write failures so pending changes can be retried', async () => {
     invokeMock.mockRejectedValue(new Error('state write failed'))
-
-    await expect(terminalAPI.stateSave(state)).resolves.toBeUndefined()
-
-    expect(errorSpy).toHaveBeenCalled()
-    errorSpy.mockRestore()
+    await expect(terminalAPI.stateSave(state)).rejects.toThrow('state write failed')
   })
 })

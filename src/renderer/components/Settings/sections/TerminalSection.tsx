@@ -1,4 +1,5 @@
-import type { ShellType } from '../../../../shared/settingsTypes'
+import { useEffect, useState } from 'react'
+import type { ShellAvailability, ShellType } from '../../../../shared/settingsTypes'
 import { SHELL_LABELS } from '../../../../shared/settingsTypes'
 import { Dropdown } from '../../App/Dropdown'
 import type { SectionProps } from './AppearanceSection'
@@ -18,14 +19,30 @@ function ShellPicker({
   value: ShellType
   onChange: (shell: ShellType) => void
 }) {
+  const [available, setAvailable] = useState<ShellAvailability>({})
+  useEffect(() => {
+    let active = true
+    void window.terminalAPI?.shellAvailability?.().then(result => {
+      if (active) setAvailable(result)
+    }).catch(() => undefined)
+    return () => { active = false }
+  }, [])
+  const fallback = value !== 'ssh' ? available[value] : undefined
+  const options = SHELL_OPTIONS.map(({ value, label }) => {
+    const resolved = value !== 'ssh' ? available[value] : undefined
+    return { value, label: resolved && resolved !== value ? `${label} (unavailable)` : label }
+  })
   return (
-    <Dropdown
-      value={value}
-      options={SHELL_OPTIONS.map((s) => ({ value: s.value, label: s.label }))}
-      onSelect={(v) => onChange(v as ShellType)}
-      ariaLabel="Default shell"
-      display={SHELL_OPTIONS.find((s) => s.value === value)?.label ?? value}
-    />
+    <div>
+      <Dropdown
+        value={value}
+        options={options}
+        onSelect={(v) => onChange(v)}
+        ariaLabel="Default shell"
+        display={options.find(item => item.value === value)?.label ?? value}
+      />
+      {fallback && fallback !== value && <div className={styles.settingDesc}>New terminals will use {SHELL_LABELS[fallback]}.</div>}
+    </div>
   )
 }
 

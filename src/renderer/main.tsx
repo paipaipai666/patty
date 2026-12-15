@@ -1,4 +1,5 @@
-import './api'
+import { installWindowCloseGuard } from './api'
+import { toast } from './store/toastStore'
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
@@ -22,6 +23,8 @@ try {
 } catch {
 
 }
+
+void installWindowCloseGuard().catch(() => toast('Could not monitor Windows close requests. Use the title bar to save and close.'))
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

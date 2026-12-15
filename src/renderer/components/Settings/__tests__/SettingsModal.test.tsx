@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createRoot } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
+import type { SshProfile } from '../../../../shared/settingsTypes'
+import { toast } from '../../../store/toastStore'
 
 const { mockUpdateSetting, mockCloseSettings, settingsState } = vi.hoisted(() => {
-  const mockUpdateSetting = vi.fn().mockResolvedValue(undefined)
+  const mockUpdateSetting = vi.fn().mockResolvedValue(true)
   const mockCloseSettings = vi.fn()
   const settingsState = {
     settings: {
@@ -35,7 +37,7 @@ const { mockUpdateSetting, mockCloseSettings, settingsState } = vi.hoisted(() =>
 
       customThemes: [] as Array<{ id: string; name: string; ui: Record<string, string>; terminal: Record<string, string> }>,
       notifications: { claudeCode: true, openCode: true, codex: true, ohMyPi: true, qwenCode: true, copilotCli: true },
-      sshProfiles: []
+      sshProfiles: [] as SshProfile[]
     },
     settingsOpen: true,
     settingsCategory: null,
@@ -108,6 +110,7 @@ const roots: ReturnType<typeof createRoot>[] = []
 beforeEach(() => {
   vi.clearAllMocks()
   settingsState.settings.customThemes = []
+  settingsState.settings.sshProfiles = []
   settingsState.settings.theme = 'dark'
   settingsState.settingsOpen = true
   document.body.innerHTML = ''
@@ -159,6 +162,63 @@ describe('SettingsModal', () => {
     expect(container.textContent).toContain('Attention Notifications')
     act(() => { (navButtons[5] as HTMLButtonElement).click() })
     expect(container.textContent).toContain('SSH Profiles')
+  })
+
+  it('shows when the selected shell would fall back without rewriting the preference', async () => {
+    const previous = window.terminalAPI
+    settingsState.settings.defaultShell = 'pwsh'
+    try {
+      Object.assign(window, { terminalAPI: { shellAvailability: vi.fn(async () => ({ pwsh: 'powershell' })) } })
+      const { container } = render()
+      await act(async () => container.querySelectorAll<HTMLButtonElement>('nav button')[1].click())
+      expect(container.querySelector<HTMLInputElement>('[aria-label="Default shell"]')?.value).toContain('PowerShell 7 (unavailable)')
+      expect(container.textContent).toContain('Windows PowerShell')
+      expect(mockUpdateSetting).not.toHaveBeenCalled()
+    } finally {
+      settingsState.settings.defaultShell = 'powershell'
+      window.terminalAPI = previous
+    }
+  })
+
+  it('imports each new SSH alias once and reports unsupported directives', async () => {
+    const existing = { id: 'first', name: 'alpha', host: 'server.example', user: 'ops' }
+    settingsState.settings.sshProfiles = [existing]
+    const alias = { name: 'beta', host: existing.host, user: existing.user, port: 2222 }
+    const sshConfigImport = vi.fn(async () => ({ success: true, profiles: [existing, alias, alias], skipped: ['Match', 'Include'] }))
+    const previous = window.terminalAPI
+    try {
+      Object.assign(window, { terminalAPI: { sshConfigImport } })
+      const { container } = render()
+      act(() => container.querySelectorAll<HTMLButtonElement>('nav button')[5].click())
+      const button = Array.from(container.querySelectorAll('button')).find(item => item.textContent === 'Import from ~/.ssh/config')!
+      await act(async () => button.click())
+      expect(mockUpdateSetting).toHaveBeenCalledWith('sshProfiles', [existing, { ...alias, id: expect.any(String) }])
+      expect(toast).toHaveBeenCalledWith('Imported 1 profile(s)', 'info')
+      expect(vi.mocked(toast).mock.calls.flat().join(' ')).toContain('Match, Include')
+    } finally {
+      window.terminalAPI = previous
+    }
+  })
+
+  it('reports an SSH import save failure and allows a retry', async () => {
+    const profiles = [{ name: 'test', host: 'test.example' }]
+    const sshConfigImport = vi.fn(async () => ({ success: true, profiles }))
+    const previous = window.terminalAPI
+    try {
+      Object.assign(window, { terminalAPI: { sshConfigImport } })
+      mockUpdateSetting.mockResolvedValueOnce(false)
+      const { container } = render()
+      act(() => container.querySelectorAll<HTMLButtonElement>('nav button')[5].click())
+      const button = Array.from(container.querySelectorAll('button')).find(item => item.textContent === 'Import from ~/.ssh/config')!
+      await act(async () => button.click())
+      expect(toast).toHaveBeenCalledTimes(1)
+      expect(toast).toHaveBeenCalledWith('SSH config import failed: Could not save SSH profiles')
+      expect(button.disabled).toBe(false)
+      await act(async () => button.click())
+      expect(toast).toHaveBeenLastCalledWith('Imported 1 profile(s)', 'info')
+    } finally {
+      window.terminalAPI = previous
+    }
   })
 
   it('shortcut capture mode works', () => {

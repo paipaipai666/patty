@@ -436,6 +436,18 @@ describe('agent snapshot reconciliation', () => {
     }
   }
 
+  it.each(['agent', 'program'])('restores the layout and keeps live updates when the %s snapshot fails', async source => {
+    const layout = persisted()
+    mockStateLoad.mockResolvedValueOnce(layout)
+    const snapshot = source === 'agent' ? mockAgentSnapshot : mockProgramSnapshot
+    snapshot.mockRejectedValueOnce(new Error('snapshot unavailable'))
+    const restored = await useSessionStore.getState().loadState()
+    expect(restored).toEqual(layout)
+    expect(useSessionStore.getState().sessions.map(session => session.id)).toEqual(['s1'])
+    capturedAgentCallback?.({ paneId: 's1', revision: 10, agent: { aiType: 'codex', status: 'working' } })
+    expect(useSessionStore.getState().agentStates.s1?.status).toBe('working')
+  })
+
   it('merges a snapshot with newer buffered events and ignores orphan panes', async () => {
     mockStateLoad.mockImplementationOnce(async () => {
       capturedAgentCallback?.({ paneId: 's1', revision: 21, agent: { aiType: 'codex', status: 'working' } })
@@ -637,6 +649,16 @@ describe('buildSessionPersistedState', () => {
     expect(result.sessions).toHaveLength(1)
     expect(result.sessions[0]).not.toHaveProperty('pid')
     expect(result.sessions[0]).not.toHaveProperty('aiType')
+  })
+
+  it('persists the requested shell and drops the runtime executable', () => {
+    const id = useSessionStore.getState().addSession({ shell: 'pwsh' })
+    const resolved = { kind: 'powershell', executable: 'powershell.exe' } as const
+    useSessionStore.getState().updatePid(id, 42, resolved)
+    expect(useSessionStore.getState().sessions[0].resolvedShell).toEqual(resolved)
+    const stored = buildSessionPersistedState().sessions[0]
+    expect(stored.shell).toBe('pwsh')
+    expect(stored).not.toHaveProperty('resolvedShell')
   })
 
   it('keeps the ssh target so sessions reconnect after restart', () => {

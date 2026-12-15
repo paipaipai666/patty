@@ -16,14 +16,14 @@ export function markTerminalOpen(id: string, shell: string): void {
   perfMark('terminal:mount')
 }
 
-export function markShellReady(id: string): void {
+export function markShellReady(id: string, resolvedShell?: string): void {
   if (firstTerminalMeasured) return
   if (!pendingStart || pendingStart.id !== id) return
 
   const duration = Date.now() - pendingStart.startTime
   const entry: FirstTerminalEntry = {
     iso: new Date().toISOString(),
-    shell: pendingStart.shell,
+    shell: resolvedShell ?? pendingStart.shell,
     durationMs: duration
   }
 

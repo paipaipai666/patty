@@ -67,13 +67,12 @@ fn settings_set(key: &str, value: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn state_load() -> Value {
-    store::load_state()
+fn state_load() -> Result<Value, String> {
+    store::try_load_state()
 }
 
 #[tauri::command]
 fn state_save(state: Value) -> Result<(), String> {
-    store::validate_state(&state)?;
     store::save_state(&state)
 }
 
@@ -120,7 +119,7 @@ fn disconnect_local_pty(connection: &str) {
 fn write_pty(id: &str, data: &str) {
     #[cfg(feature = "e2e")]
     benchmark::record_input_received(id, data);
-    if sshconn::exists(id) || sshconn::is_creating(id) {
+    if sshconn::owns(id) {
         sshconn::write(id, data)
     } else {
         pty::write(id, data)
@@ -132,7 +131,7 @@ fn resize_pty(id: &str, cols: u16, rows: u16) -> Result<(), String> {
     if cols == 0 || rows == 0 {
         return Err("Terminal dimensions must be positive".into());
     }
-    if sshconn::exists(id) || sshconn::is_creating(id) {
+    if sshconn::owns(id) {
         sshconn::resize(id, cols, rows);
         Ok(())
     } else {
@@ -142,7 +141,7 @@ fn resize_pty(id: &str, cols: u16, rows: u16) -> Result<(), String> {
 
 #[tauri::command]
 fn kill_pty(id: &str) -> Value {
-    if sshconn::exists(id) {
+    if sshconn::owns(id) {
         sshconn::kill(id);
         return json!({ "success": true });
     }
@@ -172,6 +171,13 @@ fn ssh_metrics_stop(id: &str) {
 #[tauri::command]
 fn ssh_config_import() -> Value {
     ssh::import_ssh_config()
+}
+
+#[tauri::command]
+async fn shell_availability() -> Result<HashMap<&'static str, &'static str>, String> {
+    tauri::async_runtime::spawn_blocking(pty::shell_availability)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -396,6 +402,7 @@ pub fn run() {
             ssh_metrics_start,
             ssh_metrics_stop,
             ssh_config_import,
+            shell_availability,
             get_fonts,
             hook_server_status,
             agent_state_snapshot,

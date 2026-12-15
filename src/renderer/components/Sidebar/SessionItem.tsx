@@ -5,7 +5,7 @@ import {
   type TerminalSession
 } from '../../store/sessionStore'
 import { SHELL_LABELS } from '../../../shared/settingsTypes'
-import { AGENT_STATUS_LABELS, sessionContext, sessionLocation } from '../../utils/sessionPresentation'
+import { AGENT_STATUS_LABELS, sessionContext, sessionLocation, sessionShell } from '../../utils/sessionPresentation'
 import { useSessionPreview } from './SessionPreview'
 import { ContributionGrid } from '../ContributionGrid/ContributionGrid'
 import styles from './Sidebar.module.css'
@@ -54,7 +54,7 @@ export const SessionItem = memo(function SessionItem({
       itemRef.current?.focus()
     }
   }, [isEditing])
-  const statusText = activity ? AGENT_STATUS_LABELS[activity.status] : SHELL_LABELS[session.shell]
+  const statusText = activity ? AGENT_STATUS_LABELS[activity.status] : SHELL_LABELS[sessionShell(session)]
   const context = sessionContext(session)
   const previewOpen = preview.activeId === session.id
   const statusClass =

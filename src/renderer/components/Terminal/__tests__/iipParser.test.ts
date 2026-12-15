@@ -60,6 +60,23 @@ describe('buildIipImage', () => {
 })
 
 describe('createIipStreamExtractor', () => {
+  it.each(['\x07', `${ESC}\\`])('keeps terminated non-image OSCs and text separate from the next image for %j', terminator => {
+    const image = `${ESC}]1337;File=inline=1:${PNG_B64}${terminator}`
+    for (const command of ['SetUserVar=demo=YmFy', 'CurrentDir=C:/demo', 'File=broken', 'OtherFile=inline=1:ignored']) {
+      const text = `${ESC}]1337;${command}${terminator}PS> echo ok\r\nok\r\nPS> `
+      expect(createIipStreamExtractor()(text)).toEqual({ out: text, images: [] })
+      const stream = text + image
+      for (let split = 1; split < stream.length; split++) {
+        const extract = createIipStreamExtractor()
+        const first = extract(stream.slice(0, split))
+        const second = extract(stream.slice(split))
+        const images = [...first.images, ...second.images]
+        expect(images.map(item => item.payloadBase64)).toEqual([PNG_B64])
+        expect(first.out + second.out).toBe(text + images[0].slot)
+      }
+    }
+  })
+
   it('extracts a complete omp-shaped IIP and plants a slot in the stream', () => {
     const extract = createIipStreamExtractor()
     const frame = `${ESC}]1337;File=inline=1;width=20;height=auto:${PNG_B64}\x07`

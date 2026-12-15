@@ -68,9 +68,13 @@ export const useSessionHistoryStore = create<SessionHistoryStore>((set, get) => 
       if (get().generation[paneId] !== generation) return
       set((state) => {
         const current = state.byPane[paneId] ?? emptyState
-        const selectedEntryId = quiet && snapshot.turns.some((turn) => turn.entryId === current.selectedEntryId)
+        const sameConversation = current.snapshot?.source === snapshot.source
+          && current.snapshot.conversationId === snapshot.conversationId
+        const selectedEntryId = quiet && sameConversation && snapshot.turns.some((turn) => turn.entryId === current.selectedEntryId)
           ? current.selectedEntryId
           : null
+        const retainDetail = selectedEntryId && (current.detail?.status === 'loading'
+          || (current.detail?.status === 'ready' && current.detail.detail.revision === snapshot.revision))
         return {
           byPane: {
             ...state.byPane,
@@ -79,7 +83,7 @@ export const useSessionHistoryStore = create<SessionHistoryStore>((set, get) => 
               snapshot,
               error: null,
               selectedEntryId,
-              detail: selectedEntryId ? current.detail : null
+              detail: retainDetail ? current.detail : null
             }
           }
         }
@@ -88,15 +92,11 @@ export const useSessionHistoryStore = create<SessionHistoryStore>((set, get) => 
       if (get().generation[paneId] !== generation) return
       const message = messageOf(error)
       set((state) => {
-        const current = state.byPane[paneId] ?? emptyState
-        if (quiet) {
-          return { byPane: { ...state.byPane, [paneId]: { ...current, error: message } } }
-        }
         return {
           byPane: {
             ...state.byPane,
             [paneId]: {
-              ...current,
+              ...emptyState,
               status: message.includes('No local session file') || message.includes('No conversation turns were found') ? 'unavailable' : 'error',
               error: message,
               detail: null
@@ -112,7 +112,7 @@ export const useSessionHistoryStore = create<SessionHistoryStore>((set, get) => 
     if (!state?.snapshot) return
     const turn = state.snapshot.turns.find((item) => item.entryId === entryId)
     if (!turn) return
-    if (state.detail?.status === 'ready' && state.detail.detail.entryId === entryId) {
+    if (state.detail?.status === 'ready' && state.detail.detail.entryId === entryId && state.detail.detail.revision === state.snapshot.revision) {
       set((current) => {
         const pane = current.byPane[paneId]
         if (!pane) return current
@@ -120,23 +120,30 @@ export const useSessionHistoryStore = create<SessionHistoryStore>((set, get) => 
       })
       return
     }
+    const loading = { status: 'loading' } as const
     set((current) => ({
       byPane: {
         ...current.byPane,
-        [paneId]: { ...(current.byPane[paneId] ?? state), selectedEntryId: entryId, detail: { status: 'loading' } }
+        [paneId]: { ...(current.byPane[paneId] ?? state), selectedEntryId: entryId, detail: loading }
       }
     }))
     try {
       const detail = await window.terminalAPI.sessionHistoryTurn(paneId, entryId)
+      const current = get().byPane[paneId]
+      if (current?.detail !== loading) return
+      if (current.snapshot?.revision !== detail.revision) await get().refresh(paneId, { quiet: true })
+      if (get().byPane[paneId]?.snapshot?.revision !== detail.revision || detail.entryId !== entryId) {
+        throw new Error('The conversation changed while loading the turn.')
+      }
       set((current) => {
         const pane = current.byPane[paneId]
-        if (!pane || pane.selectedEntryId !== entryId) return current
+        if (pane?.detail !== loading || pane.selectedEntryId !== entryId) return current
         return { byPane: { ...current.byPane, [paneId]: { ...pane, detail: { status: 'ready', detail } } } }
       })
     } catch (error) {
       set((current) => {
         const pane = current.byPane[paneId]
-        if (!pane || pane.selectedEntryId !== entryId) return current
+        if (pane?.detail !== loading || pane.selectedEntryId !== entryId) return current
         return { byPane: { ...current.byPane, [paneId]: { ...pane, detail: { status: 'error', error: messageOf(error) } } } }
       })
     }

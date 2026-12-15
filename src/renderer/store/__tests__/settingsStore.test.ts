@@ -102,6 +102,12 @@ describe('init', () => {
   })
 })
 
+function holdNextSave() {
+  let rejectSave!: (reason: Error) => void
+  mockSettingsSet.mockReturnValueOnce(new Promise<void>((_, reject) => { rejectSave = reject }))
+  return rejectSave
+}
+
 describe('updateSetting', () => {
   it('updates a setting optimistically', async () => {
     mockSettingsSet.mockResolvedValue(undefined)
@@ -132,6 +138,43 @@ describe('updateSetting', () => {
       '--font-mono',
       "'Fira Code', Consolas, 'Courier New', monospace"
     )
+  })
+
+  it('reports failed profile writes without reverting an unrelated preference', async () => {
+    const failFirst = holdNextSave()
+    mockSettingsSet.mockResolvedValueOnce(undefined)
+    const { updateSetting } = useSettingsStore.getState()
+    const pending = updateSetting('sshProfiles', [{ id: 'a', name: 'a', host: 'a.example' }])
+    const other = await updateSetting('defaultShell', 'pwsh')
+    failFirst(new Error('cannot save SSH profiles'))
+    const saved = await pending
+    expect(useSettingsStore.getState().settings.defaultShell).toBe('pwsh')
+    expect(useSettingsStore.getState().settings.sshProfiles).toEqual([])
+    expect(saved).toBe(false)
+    expect(other).toBe(true)
+  })
+
+  it('restores the last saved profiles after overlapping writes both fail', async () => {
+    const failFirst = holdNextSave()
+    mockSettingsSet.mockRejectedValueOnce(new Error('second failure'))
+    const { updateSetting } = useSettingsStore.getState()
+    const a = updateSetting('sshProfiles', [{ id: 'a', name: 'a', host: 'a.example' }])
+    const b = updateSetting('sshProfiles', [{ id: 'b', name: 'b', host: 'b.example' }])
+    expect(useSettingsStore.getState().settings.sshProfiles[0].id).toBe('b')
+    expect(mockSettingsSet).toHaveBeenCalledTimes(1)
+    failFirst(new Error('first failure'))
+    expect(await Promise.all([a, b])).toEqual([false, false])
+    expect(useSettingsStore.getState().settings.sshProfiles).toEqual([])
+  })
+
+  it('keeps the first successful profile write when a later edit fails', async () => {
+    mockSettingsSet.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('failed edit'))
+    const { updateSetting } = useSettingsStore.getState()
+    const profiles = [{ id: 'a', name: 'a', host: 'a.example' }]
+    const first = updateSetting('sshProfiles', profiles)
+    const second = updateSetting('sshProfiles', [])
+    expect(await Promise.all([first, second])).toEqual([true, false])
+    expect(useSettingsStore.getState().settings.sshProfiles).toEqual(profiles)
   })
 
   it('rolls back on IPC failure', async () => {

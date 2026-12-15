@@ -3,7 +3,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 const MAX_TURNS: usize = 10_000;
@@ -31,6 +32,7 @@ pub struct SessionHistoryMessage {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHistoryTurnDetail {
+    pub revision: u64,
     pub entry_id: String,
     pub ordinal: u32,
     pub created_at: Option<String>,
@@ -40,6 +42,7 @@ pub struct SessionHistoryTurnDetail {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHistorySnapshot {
+    pub revision: u64,
     pub source: String,
     pub conversation_id: String,
     pub turns: Vec<SessionHistoryTurn>,
@@ -55,14 +58,26 @@ struct Turn {
     messages: Vec<SessionHistoryMessage>,
 }
 
-#[derive(Clone)]
 struct CachedTurns {
+    revision: u64,
+    path: PathBuf,
     modified: Option<SystemTime>,
     len: u64,
     turns: Vec<Turn>,
+    entries: HashMap<String, usize>,
 }
 
-static CACHE: LazyLock<Mutex<HashMap<String, CachedTurns>>> =
+impl CachedTurns {
+    fn matches(&self, path: &Path, metadata: &fs::Metadata) -> bool {
+        self.path == path
+            && self.len == metadata.len()
+            && self.modified.is_some()
+            && self.modified == metadata.modified().ok()
+    }
+}
+
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+static CACHE: LazyLock<Mutex<HashMap<String, Arc<CachedTurns>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn strip_tag_blocks(mut text: String, tag: &str) -> String {
@@ -445,9 +460,22 @@ fn locate_omp_session(conversation_id: &str) -> Option<PathBuf> {
     None
 }
 
-fn load_turns(source: &str, conversation_id: &str) -> Result<Vec<Turn>, String> {
+fn load_turns(
+    source: &str,
+    conversation_id: &str,
+    refresh_path: bool,
+) -> Result<Arc<CachedTurns>, String> {
     if !valid_conversation_id(conversation_id) {
         return Err("Invalid conversation identifier.".into());
+    }
+    let key = format!("{source}:{conversation_id}");
+    let cached = CACHE.lock().unwrap().get(&key).cloned();
+    if !refresh_path {
+        if let Some(entry) = cached.as_ref().filter(|entry| {
+            fs::metadata(&entry.path).is_ok_and(|metadata| entry.matches(&entry.path, &metadata))
+        }) {
+            return Ok(Arc::clone(entry));
+        }
     }
     let path = match source {
         "claude-code" | "claude" => locate_claude_session(conversation_id),
@@ -458,12 +486,9 @@ fn load_turns(source: &str, conversation_id: &str) -> Result<Vec<Turn>, String> 
     .ok_or_else(|| "No local session file was found for this conversation.".to_string())?;
     let metadata =
         fs::metadata(&path).map_err(|error| format!("Could not read session file: {error}"))?;
-    let len = metadata.len();
-    let modified = metadata.modified().ok();
-    let key = format!("{source}:{conversation_id}");
-    if let Some(cached) = CACHE.lock().unwrap().get(&key) {
-        if cached.len == len && cached.modified == modified {
-            return Ok(cached.turns.clone());
+    if let Some(entry) = cached {
+        if entry.matches(&path, &metadata) {
+            return Ok(entry);
         }
     }
     let content = fs::read_to_string(&path)
@@ -477,26 +502,46 @@ fn load_turns(source: &str, conversation_id: &str) -> Result<Vec<Turn>, String> 
     if turns.is_empty() {
         return Err("No conversation turns were found in this session.".into());
     }
+    let entries = turns
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| (turn.entry_id.clone(), index))
+        .collect();
+    let entry = Arc::new(CachedTurns {
+        revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+        path,
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+        turns,
+        entries,
+    });
     let mut cache = CACHE.lock().unwrap();
-    if cache.len() >= CACHE_LIMIT {
-        cache.clear();
+    if let Some(current) = cache.get(&key) {
+        if current.matches(&entry.path, &metadata) {
+            return Ok(Arc::clone(current));
+        }
     }
-    cache.insert(
-        key,
-        CachedTurns {
-            modified,
-            len,
-            turns: turns.clone(),
-        },
-    );
-    Ok(turns)
+    let replaced = cache.insert(key, Arc::clone(&entry));
+    let evicted = if cache.len() > CACHE_LIMIT {
+        let oldest = cache
+            .iter()
+            .min_by_key(|(_, value)| value.revision)
+            .map(|(key, _)| key.clone());
+        oldest.and_then(|key| cache.remove(&key))
+    } else {
+        None
+    };
+    drop(cache);
+    drop((replaced, evicted));
+    Ok(entry)
 }
 
 pub fn snapshot(pane_id: &str) -> Result<SessionHistorySnapshot, String> {
     let (source, conversation_id) = crate::hooks::current_conversation(pane_id)
         .ok_or_else(|| "No conversation is associated with this terminal.".to_string())?;
     let source = source_name(&source)?;
-    let turns = load_turns(&source, &conversation_id)?;
+    let history = load_turns(&source, &conversation_id, true)?;
+    let turns = &history.turns;
     let truncated = turns.len() > MAX_TURNS;
     let visible = if truncated {
         &turns[turns.len() - MAX_TURNS..]
@@ -504,7 +549,8 @@ pub fn snapshot(pane_id: &str) -> Result<SessionHistorySnapshot, String> {
         &turns[..]
     };
     Ok(SessionHistorySnapshot {
-        source: source.clone(),
+        revision: history.revision,
+        source,
         conversation_id,
         turns: visible
             .iter()
@@ -523,12 +569,14 @@ pub fn turn_detail(pane_id: &str, entry_id: &str) -> Result<SessionHistoryTurnDe
     let (source, conversation_id) = crate::hooks::current_conversation(pane_id)
         .ok_or_else(|| "No conversation is associated with this terminal.".to_string())?;
     let source = source_name(&source)?;
-    let turns = load_turns(&source, &conversation_id)?;
-    let turn = turns
-        .iter()
-        .find(|turn| turn.entry_id == entry_id)
+    let history = load_turns(&source, &conversation_id, false)?;
+    let turn = history
+        .entries
+        .get(entry_id)
+        .map(|index| &history.turns[*index])
         .ok_or_else(|| "This turn is no longer available.".to_string())?;
     Ok(SessionHistoryTurnDetail {
+        revision: history.revision,
         entry_id: turn.entry_id.clone(),
         ordinal: turn.ordinal,
         created_at: turn.created_at.clone(),
@@ -655,6 +703,54 @@ fn message(role: &str, kind: &str, text: &str) -> SessionHistoryMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_commands_share_one_revision_and_invalidate_it_after_file_changes() {
+        let _guard = crate::store::TEST_ENV_LOCK.lock().unwrap();
+        let root = crate::hook_identity::ProcessKey {
+            pid: 90001,
+            created: 70,
+        };
+        let pane = "cache-probe";
+        let home = std::env::temp_dir().join(format!("patty-history-{}", std::process::id()));
+        let previous = std::env::var_os("CODEX_HOME");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        let path = home.join("sessions/cache-probe.jsonl");
+        let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello"}]}}"#;
+        let reply = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"World"}]}}"#;
+        fs::write(&path, prompt).unwrap();
+        std::env::set_var("CODEX_HOME", &home);
+        crate::hooks::tests::seed_conversation(pane, root, "codex", Some("cache-probe"));
+        let snapshot = || {
+            serde_json::to_value(session_history_snapshot(pane.into()).unwrap()).unwrap()
+        };
+        let detail = || {
+            serde_json::to_value(session_history_turn(pane.into(), "turn-1".into()).unwrap())
+                .unwrap()
+        };
+        let first = snapshot();
+        let old = detail();
+        fs::write(&path, format!("{prompt}\n{reply}")).unwrap();
+        let updated = detail();
+        let latest = snapshot();
+        fs::create_dir_all(home.join("archived_sessions")).unwrap();
+        fs::rename(&path, home.join("archived_sessions/cache-probe.jsonl")).unwrap();
+        let moved = detail();
+        crate::hooks::remove_pane(None, pane, root);
+        match previous {
+            Some(value) => std::env::set_var("CODEX_HOME", value),
+            None => std::env::remove_var("CODEX_HOME"),
+        }
+        fs::remove_dir_all(home).unwrap();
+        assert_eq!(old["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(updated["messages"][1]["text"], "World");
+        assert_eq!(moved["messages"], updated["messages"]);
+        assert!(first["revision"].is_number());
+        assert_eq!(old["revision"], first["revision"]);
+        assert_ne!(updated["revision"], first["revision"]);
+        assert_eq!(updated["revision"], latest["revision"]);
+        assert_ne!(moved["revision"], latest["revision"]);
+    }
 
     #[test]
     fn parses_claude_turns_and_keeps_assistant_text_and_tool_names() {

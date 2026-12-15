@@ -27,6 +27,7 @@ function session(aiType: 'claude' | 'codex') {
 
 function snapshot(): SessionHistorySnapshot {
 	return {
+		revision: 1,
 		source: 'claude',
 		conversationId: 'conversation-1',
 		turns: [
@@ -39,6 +40,7 @@ function snapshot(): SessionHistorySnapshot {
 
 function detail(): SessionHistoryTurnDetail {
 	return {
+		revision: 1,
 		entryId: 'turn-2',
 		ordinal: 2,
 		createdAt: '2026-11-01T10:01:00Z',
@@ -95,6 +97,46 @@ describe('local session history navigation', () => {
 		await act(async () => {})
 		expect((window as unknown as { terminalAPI: { sessionHistoryTurn: ReturnType<typeof vi.fn> } }).terminalAPI.sessionHistoryTurn).toHaveBeenCalledWith('focused-terminal', 'turn-2')
 		expect(element('[aria-label="Conversation turn preview"]').textContent).toContain('Second answer')
+	})
+
+	it.each([false, true])('does not display a different conversation with the same turn id, delayed response = %s', async delayed => {
+		let finish!: (value: SessionHistoryTurnDetail) => void
+		const api = window.terminalAPI
+		const pending = new Promise<SessionHistoryTurnDetail>(resolve => { finish = resolve })
+		if (delayed) vi.mocked(api.sessionHistoryTurn).mockReturnValueOnce(pending)
+		await act(async () => root.render(<NavigationHarness />))
+		const selectTurn = () => element<HTMLElement>('[data-history-entry-id="turn-2"]').click()
+		await act(async () => selectTurn())
+		await act(async () => { document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })) })
+		const next = snapshot()
+		next.conversationId = 'conversation-2'
+		next.turns[1].preview = 'Different prompt'
+		vi.mocked(api.sessionHistorySnapshot).mockResolvedValue(next)
+		vi.mocked(api.sessionHistoryTurn).mockResolvedValue({ ...detail(), messages: [{ role: 'assistant', kind: 'text', text: 'Different answer' }] })
+		await act(async () => element<HTMLElement>('[aria-label="Open conversation turns"]').click())
+		expect(document.body.textContent).not.toContain('Second answer')
+		await act(async () => selectTurn())
+		await act(async () => finish(detail()))
+		expect(element('[aria-label="Conversation turn preview"]').textContent).toContain('Different answer')
+		expect(document.body.textContent).not.toContain('Second answer')
+	})
+
+	it('invalidates an existing reply after the conversation file is updated', async () => {
+		await act(async () => root.render(<NavigationHarness />))
+		await act(async () => element<HTMLElement>('[data-history-entry-id="turn-2"]').click())
+		await act(async () => { document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })) })
+		vi.mocked(window.terminalAPI.sessionHistorySnapshot).mockResolvedValue({ ...snapshot(), revision: 2 })
+		vi.mocked(window.terminalAPI.sessionHistoryTurn).mockResolvedValue({ ...detail(), revision: 2, messages: [{ role: 'assistant', kind: 'text', text: 'Updated response' }] })
+		await act(async () => element<HTMLElement>('[aria-label="Open conversation turns"]').click())
+		await act(async () => element<HTMLElement>('[data-history-entry-id="turn-2"]').click())
+		expect(document.body.textContent).toContain('Updated response')
+	})
+
+	it('rejects details returned from a different history revision than the visible list', async () => {
+		vi.mocked(window.terminalAPI.sessionHistoryTurn).mockResolvedValue({ ...detail(), revision: 2 })
+		await act(async () => root.render(<NavigationHarness />))
+		await act(async () => element<HTMLElement>('[data-history-entry-id="turn-2"]').click())
+		expect(document.body.textContent).not.toContain('Second answer')
 	})
 
 	it('explains when no local transcript can be found', async () => {

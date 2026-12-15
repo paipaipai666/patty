@@ -404,12 +404,16 @@ pub(crate) mod tests {
     use std::net::TcpStream;
 
     pub(crate) fn seed_agent(pane_id: &str, root: ProcessKey) {
+        seed_conversation(pane_id, root, "opencode", None)
+    }
+
+    pub(crate) fn seed_conversation(pane_id: &str, root: ProcessKey, source: &str, conversation: Option<&str>) {
         let origin = HookOrigin {
             process_id: root.pid,
             sequence: 1,
             emitted_at: 100,
             instance_id: Some("pty-fixture".into()),
-            conversation_id: None,
+            conversation_id: conversation.map(str::to_string),
             parent_conversation_id: None,
         };
         REGISTRY
@@ -419,7 +423,7 @@ pub(crate) mod tests {
                 pane_id,
                 root,
                 actor: Some(root),
-                source: "opencode",
+                source,
                 event: "session_created",
                 role: "main",
                 origin: &origin,

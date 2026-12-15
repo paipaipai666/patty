@@ -1,4 +1,11 @@
 export type ShellType = 'powershell' | 'pwsh' | 'cmd' | 'gitbash' | 'wsl' | 'ssh'
+export type LocalShell = Exclude<ShellType, 'ssh'>
+export type ShellAvailability = Partial<Record<LocalShell, LocalShell>>
+export interface ResolvedShell {
+  kind: LocalShell
+  executable: string
+  fallbackReason?: 'notFoundOnPath' | 'unavailable'
+}
 
 
                                 

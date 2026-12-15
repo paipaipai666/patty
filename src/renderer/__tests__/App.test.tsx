@@ -218,6 +218,10 @@ function render() {
   return { container, root }
 }
 
+function remote(id: string): TerminalSession {
+  return { ...session(id), shell: 'ssh', ssh: { host: 'example.test' } }
+}
+
 function session(id: string): TerminalSession {
   return { id, title: id, shell: 'powershell', cwd: '', pid: 0, color: 'blue', collectionId: null, createdAt: 1 }
 }
@@ -353,7 +357,22 @@ describe('App', () => {
     expect(splash.classList.contains('patty-splash-hide')).toBe(true)
   })
 
+  it('discards late and queued authentication requests for closed sessions', () => {
+    hoisted.sessionState.sessions = [remote('a'), remote('b')]
+    let auth!: (id: string, info: unknown) => void
+    terminalAPI.onSshAuth = vi.fn(callback => { auth = callback; return vi.fn() })
+    const { root } = render()
+    act(() => auth('a', { kind: 'password', prompt: 'a?', attempt: 1 }))
+    expect(hoisted.shownPrompts['a?']).toBeTruthy()
+    hoisted.sessionState.sessions = [remote('b')]
+    act(() => root.render(<App />))
+    expect(hoisted.shownPrompts['a?']).toBeUndefined()
+    act(() => auth('a', { kind: 'password', prompt: 'late?', attempt: 1 }))
+    expect(hoisted.shownPrompts['late?']).toBeUndefined()
+  })
+
   it('shows the ssh auth dialog on ssh:auth and responds on submit', () => {
+    hoisted.sessionState.sessions = [remote('sess-1')]
     let authCb: ((id: string, info: unknown) => void) | null = null
     terminalAPI.onSshAuth = vi.fn((cb: typeof authCb) => { authCb = cb; return vi.fn() })
     terminalAPI.sshAuthRespond = vi.fn()
@@ -373,6 +392,7 @@ describe('App', () => {
   })
 
   it('dismisses the command palette when SSH authentication arrives and keeps it closed afterward', async () => {
+    hoisted.sessionState.sessions = [remote('remote')]
     let auth: ((id: string, info: unknown) => void) | null = null
     terminalAPI.onSshAuth = vi.fn((callback: typeof auth) => { auth = callback; return vi.fn() })
     terminalAPI.sshAuthRespond = vi.fn()
@@ -386,6 +406,7 @@ describe('App', () => {
   })
 
   it('cancelling the ssh auth dialog responds with null', () => {
+    hoisted.sessionState.sessions = [remote('sess-1')]
     let authCb: ((id: string, info: unknown) => void) | null = null
     terminalAPI.onSshAuth = vi.fn((cb: typeof authCb) => { authCb = cb; return vi.fn() })
     terminalAPI.sshAuthRespond = vi.fn()
@@ -398,6 +419,7 @@ describe('App', () => {
   })
 
   it('shows the hostkey dialog on ssh:hostkey and trusts on submit', () => {
+    hoisted.sessionState.sessions = [remote('sess-2')]
     let hostkeyCb: ((id: string, info: unknown) => void) | null = null
     terminalAPI.onSshHostkey = vi.fn((cb: typeof hostkeyCb) => { hostkeyCb = cb; return vi.fn() })
     terminalAPI.sshHostkeyRespond = vi.fn()
@@ -415,6 +437,7 @@ describe('App', () => {
   })
 
   it('queues concurrent ssh auth requests and answers them FIFO', () => {
+    hoisted.sessionState.sessions = [remote('sess-1'), remote('sess-2')]
     let authCb: ((id: string, info: unknown) => void) | null = null
     terminalAPI.onSshAuth = vi.fn((cb: typeof authCb) => { authCb = cb; return vi.fn() })
     terminalAPI.sshAuthRespond = vi.fn()

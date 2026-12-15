@@ -219,6 +219,8 @@ const PNG_B64 = 'iVBORw0KGgo'
 const ERASE_PATTERN = /\x1b\[1X/
 
 interface FakeTerminal {
+  length: number
+  getLine(index: number): unknown
   writes: string[]
   renderCallbacks: Array<() => void>
   scrollCallbacks: Array<() => void>
@@ -327,6 +329,31 @@ afterEach(() => {
 })
 
 describe('IIP overlay placement against emoji rows', () => {
+  it('reads the buffer only once for a group of images and preserves their individual anchors', async () => {
+    const { root } = await mount()
+    const term = latestTerminal()
+    const read = vi.spyOn(term, 'getLine')
+    act(() => { onDataCallback!(`😀${frame(PNG_B64)} ${frame(PNG_B64)}\r\n${frame(PNG_B64)}`) })
+    expect(lastOverlayItems().map(item => [item.slotRow, item.slotCol])).toEqual([[0, 2], [0, 4], [1, 0]])
+    expect(read.mock.calls.length).toBeLessThanOrEqual(term.length)
+    act(() => root.unmount())
+  })
+
+  it('discards a partial frame on restart without reusing slots still in scrollback', async () => {
+    const { root } = await mount()
+    const term = latestTerminal()
+    act(() => onDataCallback!(frame(PNG_B64) + frame(PNG_B64).slice(0, -1)))
+    const previous = lastOverlayItems()[0].slot
+    act(() => terminalAPI.openLocalSession.mock.calls[0][1]({ kind: 'exit', code: 1 }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    act(() => onDataCallback!('new prompt'))
+    expect(term.writes).toContain('new prompt')
+    act(() => onDataCallback!(frame(PNG_B64)))
+    expect(lastOverlayItems()).toHaveLength(1)
+    expect(lastOverlayItems()[0].slot).not.toBe(previous)
+    act(() => root.unmount())
+  })
+
   it('anchors the image at the cell column when a wide glyph precedes the slot', async () => {
     const { root } = await mount()
     const term = latestTerminal()

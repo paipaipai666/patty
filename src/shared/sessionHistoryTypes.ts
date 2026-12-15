@@ -12,6 +12,7 @@ export interface SessionHistoryMessage {
 }
 
 export interface SessionHistoryTurnDetail {
+  revision: number
   entryId: string
   ordinal: number
   createdAt: string | null
@@ -19,6 +20,7 @@ export interface SessionHistoryTurnDetail {
 }
 
 export interface SessionHistorySnapshot {
+  revision: number
   source: string
   conversationId: string
   turns: SessionHistoryTurn[]

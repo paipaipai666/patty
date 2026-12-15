@@ -166,6 +166,45 @@ describe('TerminalPane PTY lifecycle (C5)', () => {
     act(() => root.unmount())
   })
 
+  it('passes the shell reported by the native process to session state', async () => {
+    const resolvedShell = { kind: 'powershell', executable: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' }
+    localReady.mockResolvedValueOnce({ success: true, pid: 44, resolvedShell })
+    const { root } = render({ ...session, shell: 'pwsh' })
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(useSessionStore.getState().updatePid).toHaveBeenLastCalledWith(session.id, 44, resolvedShell)
+    act(() => root.unmount())
+  })
+
+  it('caps consecutive short-lived processes and leaves a manual restart available', async () => {
+    const { root, container } = render()
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    for (let count = 0; count < 6; count++) {
+      act(() => lastOnExit!())
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+    }
+    expect(terminalAPI.openLocalSession).toHaveBeenCalledTimes(6)
+    const restart = Array.from(container.querySelectorAll('button')).find(button => button.textContent === 'Restart terminal')
+    expect(restart).toBeTruthy()
+    await act(async () => restart!.click())
+    expect(terminalAPI.openLocalSession).toHaveBeenCalledTimes(7)
+    act(() => root.unmount())
+  })
+
+  it('resets the local retry budget only after a stable run', async () => {
+    const { root } = render()
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    act(() => lastOnExit!())
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    act(() => lastOnExit!())
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(terminalAPI.openLocalSession).toHaveBeenCalledTimes(2)
+    await act(async () => { await vi.advanceTimersByTimeAsync(30500) })
+    act(() => lastOnExit!())
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(terminalAPI.openLocalSession).toHaveBeenCalledTimes(4)
+    act(() => root.unmount())
+  })
+
   it('does not spawn an orphaned PTY or reattach to a disposed terminal after unmount-during-retry', async () => {
     const { root } = render()
 
@@ -283,6 +322,7 @@ describe('SSH terminal reconnection', () => {
     expect(terminalAPI.createSshSession).toHaveBeenCalledTimes(1)
     for (const [index, delay] of [1000, 2000, 4000].entries()) {
       act(() => sshExit?.(-1))
+      expect(useSessionStore.getState().updatePid).toHaveBeenLastCalledWith(remote.id, 0)
       act(() => terminalInput.deliver('offline command'))
       expect(terminalAPI.write).not.toHaveBeenCalled()
       await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1) })

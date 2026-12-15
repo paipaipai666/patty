@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -188,25 +189,60 @@ pub fn update_settings(key: &str, value: Value) -> Result<Value, String> {
     Ok(settings)
 }
 
+pub fn try_load_state() -> Result<Value, String> {
+    let dir = data_dir();
+    migrate_old_data_from(&dir, "state.json", "terminal-sidebar");
+    let raw = match fs::read_to_string(dir.join("state.json")) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let legacy = dir.with_file_name("terminal-sidebar").join("state.json");
+            if legacy.try_exists().map_err(|e| e.to_string())? {
+                return Err("Could not migrate the previous layout".into());
+            }
+            return Ok(default_state());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if !parsed.get("sessions").is_some_and(Value::is_array)
+        || parsed.get("collections").is_some_and(|value| !value.is_array())
+    {
+        return Err("Invalid saved layout".into());
+    }
+    let state = merge_state(&parsed, &default_state());
+    validate_state(&state)?;
+    Ok(state)
+}
+
 pub fn load_state() -> Value {
-    migrate_old_data_from(&data_dir(), "state.json", "terminal-sidebar");
-    let defaults = default_state();
-    load_json_from(&data_dir().join("state.json"), &defaults, merge_state)
+    try_load_state().unwrap_or_else(|_| default_state())
 }
 
 pub fn save_state(state: &Value) -> Result<(), String> {
+    validate_state(state)?;
+    try_load_state()?;
     save_atomic_to(&data_dir().join("state.json"), state)
 }
 
 
+fn validate_record_ids<'a>(state: &'a Value, key: &str) -> Result<&'a [Value], String> {
+    let records = state[key]
+        .as_array()
+        .ok_or_else(|| format!("Invalid state: {key} must be an array"))?;
+    let mut ids = HashSet::with_capacity(records.len());
+    for record in records {
+        let id = record.get("id").and_then(Value::as_str).unwrap_or_default();
+        if id.trim().is_empty() || !ids.insert(id) {
+            return Err(format!("Invalid state: missing or duplicate id in {key}"));
+        }
+    }
+    Ok(records)
+}
+
 pub fn validate_state(state: &Value) -> Result<(), String> {
     let obj = state.as_object().ok_or("Invalid state payload: not an object")?;
-    if !obj.get("sessions").is_some_and(Value::is_array) {
-        return Err("Invalid state: sessions must be an array".into());
-    }
-    if !obj.get("collections").is_some_and(Value::is_array) {
-        return Err("Invalid state: collections must be an array".into());
-    }
+    validate_record_ids(state, "sessions")?;
+    validate_record_ids(state, "collections")?;
     if !obj.get("sidebarWidth").is_some_and(Value::is_number) {
         return Err("Invalid state: sidebarWidth must be a number".into());
     }
@@ -214,14 +250,8 @@ pub fn validate_state(state: &Value) -> Result<(), String> {
         return Err("Invalid state: sidebarVisible must be a boolean".into());
     }
 
-    if let Some(workspaces) = obj.get("workspaces") {
-        let list = workspaces
-            .as_array()
-            .ok_or("Invalid state: workspaces must be an array")?;
-        for ws in list {
-            if !ws.get("id").is_some_and(Value::is_string) {
-                return Err("Invalid state: workspace id must be a string".into());
-            }
+    if obj.contains_key("workspaces") {
+        for ws in validate_record_ids(state, "workspaces")? {
             let tree = ws.get("paneTree").ok_or("Invalid state: workspace missing paneTree")?;
             if !validate_pane_tree(tree) {
                 return Err("Invalid state: malformed paneTree".into());

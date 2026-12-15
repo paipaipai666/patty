@@ -35,6 +35,7 @@ pub struct Session {
     hook_root: Option<crate::hook_identity::ProcessKey>,
     cwd: Option<String>,
     shell: Option<String>,
+    resolved_shell: ResolvedShell,
     writer: mpsc::Sender<Input>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
@@ -109,13 +110,15 @@ pub(crate) fn emit(app: &Option<AppHandle>, event: &str, payload: impl serde::Se
 
 
 
-fn shell_paths(name: &str) -> Option<&'static str> {
-    match name {
-        "powershell" => Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
-        "cmd" => Some(r"C:\Windows\System32\cmd.exe"),
-        "wsl" => Some(r"C:\Windows\System32\wsl.exe"),
-        _ => None,
-    }
+fn shell_paths(name: &str) -> Option<PathBuf> {
+    let command = match name {
+        "powershell" => r"WindowsPowerShell\v1.0\powershell.exe",
+        "cmd" => "cmd.exe",
+        "wsl" => "wsl.exe",
+        _ => return None,
+    };
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    Some(PathBuf::from(windows).join("System32").join(command))
 }
 
 
@@ -155,47 +158,51 @@ fn find_gitbash() -> Option<PathBuf> {
 
 
 fn find_pwsh() -> Option<PathBuf> {
-    static PWSH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    PWSH.get_or_init(|| {
-        let out = Command::new("where.exe").arg("pwsh").creation_flags(0x08000000).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let first = stdout.lines().next()?.trim();
-        let path = PathBuf::from(first);
-        path.exists().then_some(path)
-    })
-    .clone()
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("pwsh.exe"))
+        .find(|path| path.is_file())
 }
 
-fn detect_default_shell() -> String {
-    find_pwsh()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| shell_paths("powershell").unwrap().to_string())
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolvedShell {
+    kind: &'static str,
+    executable: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_reason: Option<&'static str>,
+}
+
+fn resolve_shell(requested: Option<&str>) -> ResolvedShell {
+    let name = requested.unwrap_or_default().to_ascii_lowercase();
+    let selected = match name.as_str() {
+        "gitbash" => find_gitbash().map(|path| ("gitbash", path)),
+        "cmd" => shell_paths("cmd").map(|path| ("cmd", path)),
+        "wsl" => shell_paths("wsl").map(|path| ("wsl", path)),
+        "powershell" => shell_paths("powershell").map(|path| ("powershell", path)),
+        _ => None,
+    };
+    let (kind, path) = selected.filter(|(_, path)| path.is_file())
+        .or_else(|| find_pwsh().map(|path| ("pwsh", path)))
+        .unwrap_or_else(|| ("powershell", shell_paths("powershell").unwrap()));
+    let fallback_reason = match name.as_str() {
+        "" => None,
+        requested if requested == kind => None,
+        "pwsh" => Some("notFoundOnPath"),
+        _ => Some("unavailable"),
+    };
+    ResolvedShell { kind, executable: path.to_string_lossy().into_owned(), fallback_reason }
 }
 
 pub fn shell_path(shell_name: Option<&str>) -> String {
-    let Some(name) = shell_name else {
-        return detect_default_shell();
-    };
-    let key = name.to_lowercase();
-    if key == "pwsh" {
-        return find_pwsh()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(detect_default_shell);
-    }
-    if key == "gitbash" {
-        return find_gitbash()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(detect_default_shell);
-    }
-    if let Some(path) = shell_paths(&key) {
-        if Path::new(path).exists() {
-            return path.to_string();
-        }
-    }
-    detect_default_shell()
+    resolve_shell(shell_name).executable
+}
+
+pub(crate) fn shell_availability() -> HashMap<&'static str, &'static str> {
+    ["powershell", "pwsh", "cmd", "gitbash", "wsl"]
+        .into_iter()
+        .map(|name| (name, resolve_shell(Some(name)).kind))
+        .collect()
 }
 
 fn script_path(file_name: &str) -> PathBuf {
@@ -654,8 +661,8 @@ fn spawn_inner(
     rows: Option<u16>,
     activated: bool,
     attachment: Option<(String, SendMessage)>,
-) -> Result<u32, String> {
-    let shell_path = shell_path(shell);
+) -> Result<Arc<Session>, String> {
+    let resolved_shell = resolve_shell(shell);
     let cwd = normalize_cwd(cwd);
     let working_dir = cwd
         .map(String::from)
@@ -672,8 +679,8 @@ fn spawn_inner(
         })
         .map_err(|e| e.to_string())?;
 
-    let mut cmd = CommandBuilder::new(&shell_path);
-    cmd.args(shell_spawn_args(&shell_path));
+    let mut cmd = CommandBuilder::new(&resolved_shell.executable);
+    cmd.args(shell_spawn_args(&resolved_shell.executable));
     cmd.cwd(&working_dir);
     for key in terminal_identity_envs_to_strip() {
         cmd.env_remove(key);
@@ -724,6 +731,7 @@ fn spawn_inner(
         hook_root: crate::hook_identity::process_key(pid),
         cwd: cwd.map(String::from),
         shell: shell.map(String::from),
+        resolved_shell,
         writer: writer_tx,
         master: Mutex::new(pair.master),
         child: child.clone(),
@@ -739,7 +747,7 @@ fn spawn_inner(
     let wait_id = id.to_string();
     thread::spawn(move || wait_loop(wait_id, child));
 
-    Ok(pid)
+    Ok(session)
 }
 
 pub(crate) fn create(
@@ -773,7 +781,7 @@ pub(crate) fn create(
                     }
                 }
                 existing.activated.store(true, Ordering::Relaxed);
-                return create_success(existing.pid);
+                return create_success(existing.pid, &existing.resolved_shell);
             }
             Some(_) => map.remove(id),
             None => None,
@@ -785,7 +793,7 @@ pub(crate) fn create(
     }
 
     match spawn_inner(app, id, cwd, shell, cols, rows, true, attachment) {
-        Ok(pid) => create_success(pid),
+        Ok(session) => create_success(session.pid, &session.resolved_shell),
         Err(e) => {
             eprintln!("[pty] create failed for {id}: {e}");
             json!({ "pid": 0, "success": false, "error": e })
@@ -793,12 +801,12 @@ pub(crate) fn create(
     }
 }
 
-fn create_success(pid: u32) -> Value {
+fn create_success(pid: u32, shell: &ResolvedShell) -> Value {
     let windows_pty = json!({
         "backend": "conpty",
         "buildNumber": crate::conpty::XTERM_REFLOW_COMPATIBILITY_BUILD,
     });
-    json!({ "pid": pid, "success": true, "windowsPty": windows_pty })
+    json!({ "pid": pid, "success": true, "windowsPty": windows_pty, "resolvedShell": shell })
 }
 
 
@@ -942,7 +950,7 @@ mod tests {
 
     #[test]
     fn bundled_conpty_advertises_reflow_capability_independently_of_the_os_build() {
-        assert_eq!(create_success(123)["windowsPty"], json!({
+        assert_eq!(create_success(123, &resolve_shell(Some("cmd")))["windowsPty"], json!({
             "backend": "conpty",
             "buildNumber": 21376,
         }));
@@ -1261,7 +1269,7 @@ mod tests {
     }
 
     fn spawn_inner(app: Option<&AppHandle>, id: &str, cwd: Option<&str>, shell: Option<&str>, cols: Option<u16>, rows: Option<u16>, activated: bool) -> Result<u32, String> {
-        super::spawn_inner(app, id, cwd, shell, cols, rows, activated, None)
+        super::spawn_inner(app, id, cwd, shell, cols, rows, activated, None).map(|s| s.pid)
     }
 
     struct EnsureTestSession {
@@ -1381,6 +1389,32 @@ mod tests {
     }
 
     #[test]
+    fn missing_pwsh_reports_the_running_shell_on_create_and_reattach() {
+        const PROBE: &str = "PATTY_TEST_NO_PWSH";
+        if std::env::var_os(PROBE).is_none() {
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pty::tests::missing_pwsh_reports_the_running_shell_on_create_and_reattach", "--nocapture"])
+                .env(PROBE, "1").env("PATH", system).output().unwrap();
+            let log = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && log.contains("1 passed"), "{log} {}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        assert!(find_pwsh().is_none());
+        assert_eq!(shell_availability()["pwsh"], "powershell");
+        assert_eq!(shell_availability()["cmd"], "cmd");
+        let session = EnsureTestSession::new("missing-pwsh");
+        let first = create(None, &session.id, None, Some("pwsh"), Some(80), Some(24));
+        assert_eq!(first["success"], true, "{first}");
+        assert_eq!(first["resolvedShell"]["kind"], "powershell");
+        assert_eq!(first["resolvedShell"]["fallbackReason"], "notFoundOnPath");
+        assert_eq!(first["resolvedShell"]["executable"], shell_path(Some("powershell")));
+        let again = create(None, &session.id, None, Some("cmd"), Some(100), Some(30));
+        assert_eq!(again["pid"], first["pid"]);
+        assert_eq!(again["resolvedShell"], first["resolvedShell"]);
+    }
+
+    #[test]
     fn conpty_delivers_warm_replay_and_tail_before_reporting_exit() {
         use crate::pty_output::{acknowledge, Message};
         let session = EnsureTestSession::new("warm-once");
@@ -1402,6 +1436,8 @@ mod tests {
         let first = super::create(None, &session.id, session.cwd.to_str(), Some("cmd"), Some(80), Some(24),
             Some((connection.clone(), Arc::new(move |message| tx.send(message.clone()).is_ok()))));
         assert_eq!(first["pid"], pid);
+        assert_eq!(first["resolvedShell"]["kind"], "cmd");
+        assert!(first["resolvedShell"].get("fallbackReason").is_none());
         write(&session.id, "echo LAST_%COMSPEC:~0,0%LINE & exit /b 7\r");
         let mut output = String::new();
         let mut through = 0;
@@ -1481,6 +1517,17 @@ mod tests {
         assert_eq!(unchanged["pid"], first["pid"]);
         let size = native.master.lock().unwrap().get_size().unwrap();
         assert_eq!((size.cols, size.rows), (132, 43));
+    }
+
+    #[test]
+    fn powershell_interrupt_survives_a_new_process_group() {
+        use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+        let result = Command::new(std::env::current_exe().unwrap())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .args(["--exact", "pty::tests::powershell_command_lifecycle_reports_native_codes_and_preserves_shell_state", "--nocapture"])
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && log.contains("1 passed"), "{log} {}", String::from_utf8_lossy(&result.stderr));
     }
 
     #[test]

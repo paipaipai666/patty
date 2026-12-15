@@ -1,5 +1,5 @@
 import { useSessionStore } from '../../store/sessionStore'
-import { AGENT_STATUS_LABELS, sessionLocation, sessionTool } from '../../utils/sessionPresentation'
+import { AGENT_STATUS_LABELS, sessionLocation, sessionShell, sessionTool } from '../../utils/sessionPresentation'
 import { SHELL_LABELS } from '../../../shared/settingsTypes'
 import { TransientPanel } from './TransientPanel'
 import { useCommandState } from '../../hooks/useCommandState'
@@ -17,7 +17,10 @@ export function SessionInfo({ sessionId, onClose }: { sessionId: string; onClose
     {session ? <dl>
       <dt>Name</dt><dd>{session.title}</dd>
       <dt>Tool</dt><dd>{sessionTool(session)}</dd>
-      <dt>Shell</dt><dd>{SHELL_LABELS[session.shell]}</dd>
+      <dt>Shell</dt><dd>{SHELL_LABELS[sessionShell(session)]}</dd>
+      {session.resolvedShell && session.resolvedShell.kind !== session.shell && <><dt>Requested shell</dt><dd>{SHELL_LABELS[session.shell]}</dd></>}
+      {session.resolvedShell?.fallbackReason && <><dt>Reason</dt><dd>{session.resolvedShell.fallbackReason === 'notFoundOnPath' ? 'pwsh.exe was not found on PATH.' : 'The requested shell was unavailable.'}</dd></>}
+      {session.resolvedShell && <><dt>Executable</dt><dd>{session.resolvedShell.executable}</dd></>}
       <dt>Folder</dt><dd>{session.cwd || 'Not reported'}</dd>
       {session.shell === 'ssh' && <><dt>Connection</dt><dd>{sessionLocation(session)}</dd></>}
       <dt>Status</dt><dd>{activity ? AGENT_STATUS_LABELS[activity.status] : 'Shell session'}</dd>

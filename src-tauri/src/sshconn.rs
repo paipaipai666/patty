@@ -440,6 +440,11 @@ pub fn exists(id: &str) -> bool {
     SESSIONS.read().unwrap().contains_key(id)
 }
 
+pub fn owns(id: &str) -> bool {
+    let sessions = SESSIONS.read().unwrap();
+    sessions.contains_key(id) || is_creating(id)
+}
+
 pub fn is_creating(id: &str) -> bool {
     CREATING.lock().unwrap().contains_key(id)
 }
@@ -541,35 +546,35 @@ pub async fn create(
 ) -> Value {
 
     let epoch = kill_epoch(id);
-    let (abort_registration, claim_epoch) = loop {
+    let abort_registration = loop {
         let claim = {
             let mut creating = CREATING.lock().unwrap();
+            if kill_epoch(id) != epoch {
+                return json!({ "pid": 0, "success": false, "error": "cancelled" });
+            }
             match creating.entry(id.to_string()) {
                 Entry::Occupied(_) => None,
                 Entry::Vacant(slot) => {
                     let (handle, registration) = AbortHandle::new_pair();
                     slot.insert(handle);
-                    Some((registration, kill_epoch(id)))
+                    Some(registration)
                 }
             }
         };
         let Some(claim) = claim else {
-            if kill_epoch(id) != epoch {
-                return json!({ "pid": 0, "success": false, "error": "cancelled" });
-            }
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
         if !exists(id) {
             break claim;
         }
-        CREATING.lock().unwrap().remove(id);
+        release_claim(id, epoch);
         resize(id, cols, rows);
         return create_success();
     };
 
-    let result = Abortable::new(create_inner(app, id, target, cols, rows), abort_registration).await;
-    release_claim(id, claim_epoch);
+    let result = Abortable::new(create_inner(app, id, target, cols, rows, epoch), abort_registration).await;
+    release_claim(id, epoch);
     match result {
         Ok(value) => value,
 
@@ -694,6 +699,7 @@ async fn create_inner(
     target: SshTarget,
     cols: u16,
     rows: u16,
+    epoch: u64,
 ) -> Value {
 
     let host = target.host.clone();
@@ -744,6 +750,10 @@ async fn create_inner(
     }
     let (mut read_half, write_half) = channel.split();
 
+    let mut map = SESSIONS.write().unwrap();
+    if kill_epoch(id) != epoch {
+        return json!({ "pid": 0, "success": false, "error": "cancelled" });
+    }
     let (tx, rx) = mpsc::unbounded_channel();
     let session = Arc::new(SshSession {
         writer: write_half,
@@ -754,25 +764,21 @@ async fn create_inner(
     });
     tauri::async_runtime::spawn(run_writer(session.clone(), rx));
 
-    {
-        let mut map = SESSIONS.write().unwrap();
-        map.insert(id.to_string(), session.clone());
-        drop(map);
-        if let Some(pending) = PENDING_INPUT.lock().unwrap().get_mut(id) {
-            pending.total = 0;
-            for chunk in std::mem::take(&mut pending.chunks) {
-                let _ = session.tx.send(WriterMsg::Data(chunk));
-            }
-            if let Some((cols, rows)) = pending.resize.take() {
-                let _ = session.tx.send(WriterMsg::Resize(cols as u32, rows as u32));
-            }
+    map.insert(id.to_string(), session.clone());
+    if let Some(pending) = PENDING_INPUT.lock().unwrap().remove(id) {
+        for chunk in pending.chunks {
+            let _ = session.tx.send(WriterMsg::Data(chunk));
+        }
+        if let Some((cols, rows)) = pending.resize {
+            let _ = session.tx.send(WriterMsg::Resize(cols as u32, rows as u32));
         }
     }
+    drop(map);
 
     let loop_id = id.to_string();
     let loop_app = app.clone();
     let loop_session = session.clone();
-    let loop_epoch = kill_epoch(id);
+    let loop_epoch = epoch;
     tauri::async_runtime::spawn(async move {
         let mut carry: Vec<u8> = Vec::new();
         let mut exit_status = None;
@@ -1438,6 +1444,40 @@ mod tests {
     }
 
 
+
+    #[tokio::test]
+    async fn ipc_close_cancels_pending_ssh_and_queued_input() {
+        let env = setup("ipc-close").await;
+        let id = env.id.clone();
+        let target = env.target();
+        let opening = tokio::spawn(async move { create(None, &id, target, 80, 24).await });
+        wait_event("ssh:hostkey").await;
+        crate::write_pty(&env.id, "echo queued\r");
+        assert_eq!(crate::kill_pty(&env.id)["success"], true);
+        assert!(!is_creating(&env.id));
+        assert!(!PENDING_HOSTKEY.lock().unwrap().contains_key(&env.id));
+        assert!(!PENDING_INPUT.lock().unwrap().contains_key(&env.id));
+        let result = tokio::time::timeout(Duration::from_secs(2), opening).await.unwrap().unwrap();
+        assert_eq!(result["error"], "cancelled");
+        assert!(!exists(&env.id));
+    }
+
+    #[tokio::test]
+    async fn ipc_close_also_cancels_a_waiting_attachment() {
+        let env = setup("close-waiter").await;
+        let id = env.id.clone();
+        let target = env.target();
+        let opening = tokio::spawn(async move { create(None, &id, target, 80, 24).await });
+        wait_event("ssh:hostkey").await;
+        let waiting = create(None, &env.id, env.target(), 120, 40);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        crate::kill_pty(&env.id);
+        assert_eq!(opening.await.unwrap()["error"], "cancelled");
+        let result = tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap();
+        assert_eq!(result["error"], "cancelled");
+        assert!(!is_creating(&env.id));
+    }
 
     #[tokio::test]
     async fn kill_during_pending_create_aborts_and_recreate_succeeds() {

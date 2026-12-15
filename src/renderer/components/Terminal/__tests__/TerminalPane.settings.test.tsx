@@ -30,7 +30,13 @@ vi.mock('@xterm/xterm', () => {
 })
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} loadAddon() {} } }))
 vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class { dispose() {} } }))
-vi.mock('@xterm/addon-webgl', () => ({ WebglAddon: class { dispose() {} clearTextureAtlas() {} } }))
+const renderers = vi.hoisted(() => [] as Array<{ stop: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }>)
+vi.mock('@xterm/addon-webgl', () => ({ WebglAddon: class {
+  stop = vi.fn()
+  dispose = vi.fn()
+  _renderer = { _cursorBlinkStateManager: { dispose: this.stop } }
+  constructor() { renderers.push(this) }
+} }))
 vi.mock('@xterm/addon-image', () => ({ ImageAddon: class { dispose() {} } }))
 vi.mock('@xterm/addon-unicode11', () => ({ Unicode11Addon: class { dispose() {} } }))
 
@@ -67,7 +73,18 @@ const terminalAPI = {
 
 const session = { id: 'sess-m4', cwd: 'C:\\', shell: 'powershell.exe' } as any
 
+const getContext = HTMLCanvasElement.prototype.getContext
+const canvasContext = vi.fn().mockImplementation((type: string) => type === 'webgl2' ? {
+  isContextLost: () => false,
+  clearColor: vi.fn(),
+  clear: vi.fn(),
+  readPixels: (...args: unknown[]) => { (args[6] as Uint8Array)[0] = 255 }
+} : null)
+
 beforeEach(() => {
+  renderers.length = 0
+  canvasContext.mockClear()
+  HTMLCanvasElement.prototype.getContext = canvasContext
   vi.useFakeTimers()
   ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
   ;(globalThis as any).ResizeObserver = class {
@@ -84,6 +101,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  HTMLCanvasElement.prototype.getContext = getContext
   vi.useRealTimers()
 })
 
@@ -96,6 +114,68 @@ function render() {
   })
   return { container, root }
 }
+
+describe('TerminalPane renderer lifetime', () => {
+  it('stops blinking on hide, context replacement and unmount without changing settings', () => {
+    const { root, container } = render()
+    const pane = container.firstElementChild!
+    act(() => root.render(<TerminalPane session={session} visible={false} />))
+    expect(renderers).toHaveLength(1)
+    expect(renderers[0].dispose).toHaveBeenCalledOnce()
+    act(() => root.render(<TerminalPane session={session} visible />))
+    act(() => {
+      pane.dispatchEvent(new Event('webglcontextlost'))
+      pane.dispatchEvent(new Event('webglcontextrestored'))
+    })
+    act(() => root.unmount())
+    expect(renderers).toHaveLength(3)
+    for (const renderer of renderers) {
+      expect(renderer.stop).toHaveBeenCalledOnce()
+      expect(renderer.stop).toHaveBeenCalledBefore(renderer.dispose)
+      expect(renderer.dispose).toHaveBeenCalledOnce()
+    }
+    expect(useSettingsStore.getState().settings.cursorBlink).toBe(true)
+  })
+
+  it('cancels the pending fallback when the lost context is hidden', () => {
+    const { root, container } = render()
+    const pane = container.firstElementChild!
+    act(() => { pane.dispatchEvent(new Event('webglcontextlost')) })
+    act(() => root.render(<TerminalPane session={session} visible={false} />))
+    act(() => { vi.advanceTimersByTime(2100) })
+    act(() => { pane.dispatchEvent(new Event('webglcontextrestored')) })
+    expect(renderers).toHaveLength(1)
+    act(() => root.render(<TerminalPane session={session} visible />))
+    expect(renderers).toHaveLength(2)
+    act(() => root.unmount())
+    for (const renderer of renderers) expect(renderer.stop).toHaveBeenCalledOnce()
+  })
+
+  it('leaves a later canvas override in place when the final terminal closes', () => {
+    const { root } = render()
+    const other = vi.fn().mockReturnValue(null)
+    HTMLCanvasElement.prototype.getContext = other
+    act(() => root.unmount())
+    expect(HTMLCanvasElement.prototype.getContext).toBe(other)
+  })
+
+  it('shares the image layer workaround, passes through other canvases and restores the prototype', () => {
+    const a = render()
+    const b = render()
+    const canvas = document.createElement('canvas')
+    const options = { alpha: true, desynchronized: true }
+    const installed = HTMLCanvasElement.prototype.getContext
+    act(() => a.root.unmount())
+    expect(HTMLCanvasElement.prototype.getContext).toBe(installed)
+    canvas.getContext('2d', options)
+    canvas.classList.add('xterm-image-layer')
+    canvas.getContext('2d', options)
+    act(() => b.root.unmount())
+    expect(canvasContext.mock.calls.slice(-2)).toEqual([['2d', options], ['2d', { ...options, desynchronized: false }]])
+    expect(HTMLCanvasElement.prototype.getContext).toBe(canvasContext)
+    expect(options.desynchronized).toBe(true)
+  })
+})
 
 describe('TerminalPane settings reactivity (M4)', () => {
   it('does not re-fit panes when a non-layout setting changes', async () => {

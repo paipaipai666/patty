@@ -32,6 +32,10 @@ export function sessionContext(session: TerminalSession): string {
   return location ? `${tool} · ${location}` : tool
 }
 
+export function sessionShell(session: TerminalSession) {
+  return session.resolvedShell?.kind ?? session.shell
+}
+
 export function sessionTool(session: TerminalSession): string {
-  return session.aiType ? AGENT_LABELS[session.aiType] : SHELL_LABELS[session.shell]
+  return session.aiType ? AGENT_LABELS[session.aiType] : SHELL_LABELS[sessionShell(session)]
 }

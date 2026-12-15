@@ -1,8 +1,9 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import { toast } from './store/toastStore'
 import { flushNow } from './store/dirtyScheduler'
-import type { AppSettings, CustomTheme, SshTarget, SshProfileDraft, RawStats, SshAuthRequest, SshHostkeyRequest } from '../shared/settingsTypes'
+import type { AppSettings, CustomTheme, ResolvedShell, ShellAvailability, SshTarget, SshProfileDraft, RawStats, SshAuthRequest, SshHostkeyRequest } from '../shared/settingsTypes'
 import type { MetricSample, FirstTerminalEntry, MetricsSnapshot } from '../shared/metricsTypes'
 import type { PersistedState } from '../shared/stateTypes'
 import type { IWindowsPty } from '@xterm/xterm'
@@ -14,13 +15,38 @@ import { parseProgramBatch, type ProgramBatch } from '../shared/programTypes'
 import type { SessionHistorySnapshot, SessionHistoryTurnDetail } from '../shared/sessionHistoryTypes'
 
 const appWindow = getCurrentWindow()
+let closing = false
+
+async function windowClose() {
+  if (closing) return
+  closing = true
+  try {
+    try {
+      await flushNow()
+    } catch {
+      if (!window.confirm('Patty could not save your workspace. Close without saving? Cancel to keep working and retry.')) return
+    }
+    await appWindow.destroy()
+  } catch {
+    toast('Could not close the window. Please try again.')
+  } finally {
+    closing = false
+  }
+}
+
+export function installWindowCloseGuard() {
+  return appWindow.onCloseRequested(event => {
+    event.preventDefault()
+    return windowClose()
+  })
+}
 
 type Unsubscribe = () => void
 
 
 const asyncUnsub = (registration: Promise<Unsubscribe>): Unsubscribe => {
   return () => {
-    void registration.then((unlisten) => unlisten())
+    void registration.then((unlisten) => unlisten(), () => undefined)
   }
 }
 
@@ -53,6 +79,7 @@ export interface PtyResult {
   success: boolean
   error?: string
   windowsPty?: IWindowsPty
+  resolvedShell?: ResolvedShell
 }
 
 const pendingLocalStarts = new Map<string, Promise<PtyResult>>()
@@ -167,14 +194,7 @@ export const terminalAPI = {
   windowMinimize: () => void appWindow.minimize(),
   windowSetMaterial: async (request: WindowMaterialRequest) => parseWindowMaterial(await invoke<unknown>('window_set_material', { request })),
   windowMaximize: () => void appWindow.toggleMaximize(),
-  windowClose: async () => {
-    try {
-      await flushNow()
-    } catch (err) {
-      console.error('[state] close flush failed:', err)
-    }
-    await appWindow.close()
-  },
+  windowClose,
 
   onMaximizeChange: (callback: (maximized: boolean) => void): Unsubscribe =>
     asyncUnsub(
@@ -184,8 +204,9 @@ export const terminalAPI = {
     ),
 
 
+  shellAvailability: () => invoke<ShellAvailability>('shell_availability'),
   sshConfigImport: () =>
-    invoke<{ success: boolean; profiles: SshProfileDraft[] }>('ssh_config_import'),
+    invoke<{ success: boolean; profiles: SshProfileDraft[]; skipped?: string[]; error?: string }>('ssh_config_import'),
 
 
   sshAuthRespond: (id: string, secret: string | null, remember = false) => {
@@ -238,10 +259,7 @@ export const terminalAPI = {
 
 
   stateLoad: () => invoke<PersistedState>('state_load'),
-  stateSave: (state: PersistedState) =>
-    invoke<void>('state_save', { state }).catch((err) => {
-      console.error('[state] save failed:', err)
-    }),
+  stateSave: (state: PersistedState) => invoke<void>('state_save', { state }),
 
 
   perfEnabled: import.meta.env.VITE_PATTY_PERF === '1',

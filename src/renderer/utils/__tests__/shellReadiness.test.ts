@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 let markTerminalOpen: (id: string, shell: string) => void
-let markShellReady: (id: string) => void
+let markShellReady: (id: string, shell?: string) => void
 
 beforeEach(async () => {
   vi.useFakeTimers()
@@ -33,6 +33,16 @@ describe('shellReadiness', () => {
       shell: 'powershell',
       durationMs: 1500
     })
+  })
+
+  it('attributes startup to the resolved program without restarting the timer', () => {
+    vi.setSystemTime(1000)
+    markTerminalOpen('s1', 'pwsh')
+    vi.setSystemTime(2500)
+    markShellReady('s1', 'powershell')
+    expect(window.terminalAPI.metricsRecordFirstTerminal).toHaveBeenCalledWith(expect.objectContaining({
+      shell: 'powershell', durationMs: 1500
+    }))
   })
 
   it('markShellReady with non-matching id does nothing', async () => {

@@ -3,8 +3,6 @@ import { Terminal, type ITerminalOptions } from '@xterm/xterm'
 import { invoke } from '@tauri-apps/api/core'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
-import { WebglAddon } from '@xterm/addon-webgl'
-import { CanvasAddon } from '@xterm/addon-canvas'
 import { ImageAddon } from '@xterm/addon-image'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import '@xterm/xterm/css/xterm.css'
@@ -15,7 +13,6 @@ import { useSettingsStore } from '../../store/settingsStore'
 import { getThemeColors } from '../../styles/themes'
 import { perfMark, perfMeasure } from '../../../shared/perf'
 import styles from './Terminal.module.css'
-import { createIIPStreamPatcher } from './iipStreamPatcher'
 import { cellAlignedLines, createIipStreamExtractor, findIipSlot, fitIipToCells } from './iipParser'
 import type { CellSize, IipImage } from './iipParser'
 import {
@@ -33,10 +30,10 @@ import { registerOsc7Handler } from '../../utils/osc7Handler'
 import { registerOmpFrameObserver } from '../../utils/ompFrameObserver'
 import { PaneProbe, panes as benchmarkPanes } from '../../benchmark/probe'
 import type { PtyResult } from '../../api'
-import { markTerminalOpen } from '../../utils/shellReadiness'
+import { markShellReady, markTerminalOpen } from '../../utils/shellReadiness'
 import { createPtyResizeQueue } from './ptyResizeQueue'
 import { terminalOutputScheduler } from './outputScheduler'
-import { startWebglAtlasGuard } from './webglAtlasGuard'
+import { createTerminalRenderer } from './terminalRenderer'
 
 interface TerminalPaneProps {
   session: TerminalSession
@@ -48,35 +45,11 @@ interface TerminalPaneProps {
 
 const SSH_TRANSPORT_LOST = -1
 const SSH_RECONNECT_DELAYS = [1000, 2000, 4000]
-const SSH_STABLE_CONNECTION_MS = 30000
+const LOCAL_RESTART_DELAYS = [500, 1000, 2000, 4000, 8000]
+const STABLE_SESSION_MS = 30000
 
 const perfEnabled = (window as any).terminalAPI?.perfEnabled === true
 
-
-let webglSupported: boolean | null = null
-let webglPermanentlyLost = false
-
-function webglUsable(): boolean {
-  if (webglPermanentlyLost) return false
-  if (webglSupported === null) {
-    try {
-      const gl = document.createElement('canvas').getContext('webgl2')
-      if (!gl || gl.isContextLost()) {
-        webglSupported = false
-      } else {
-
-        gl.clearColor(1, 0, 0, 1)
-        gl.clear(gl.COLOR_BUFFER_BIT)
-        const px = new Uint8Array(4)
-        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px)
-        webglSupported = px[0] > 200
-      }
-    } catch {
-      webglSupported = false
-    }
-  }
-  return webglSupported
-}
 
 export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
   const visibleRef = useRef(visible)
@@ -87,30 +60,14 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
   const navigationObserverRef = useRef<ReturnType<typeof registerOmpFrameObserver> | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
   const ptyResizeRef = useRef<ReturnType<typeof createPtyResizeQueue> | null>(null)
-  const webglAddonRef = useRef<WebglAddon | null>(null)
-  const canvasAddonRef = useRef<CanvasAddon | null>(null)
-
-  const contextLossTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const rendererRef = useRef<ReturnType<typeof createTerminalRenderer> | null>(null)
   const ptyCreatedRef = useRef(false)
-
-  const atlasGuardRef = useRef<(() => void) | null>(null)
-  const ptyRetryCountRef = useRef(0)
-  const PTY_MAX_RETRIES = 5
 
   const sessionRef = useRef(session)
   sessionRef.current = session
   const onUsedRef = useRef(onUsed)
   onUsedRef.current = onUsed
 
-  const iipPatcherRef = useRef<((data: string) => string) | null>(null)
-  if (!iipPatcherRef.current) {
-    iipPatcherRef.current = createIIPStreamPatcher()
-  }
-
-  const iipExtractRef = useRef<((data: string) => { out: string; images: IipImage[] }) | null>(null)
-  if (!iipExtractRef.current) {
-    iipExtractRef.current = createIipStreamExtractor()
-  }
   const [iipItems, setIipItems] = useState<IipOverlayItem[]>([])
   const termForIipRef = useRef<Terminal | null>(null)
   const [cellSize, setCellSize] = useState<CellSize>(FALLBACK_CELL_SIZE)
@@ -193,7 +150,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
 
 
      
-  const placeIipImage = (term: Terminal, image: IipImage) => {
+  const placeIipImage = (term: Terminal, image: IipImage, lines: readonly string[]) => {
     const key =
       image.payloadBase64.length +
       ':' +
@@ -204,7 +161,6 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
     const generation = ptyGenerationRef.current
     const buf = term.buffer.active
 
-    const lines = cellAlignedLines(buf)
     const hit = findIipSlot(lines, image.slot)
     const cursorAbs = buf.baseY + buf.cursorY
 
@@ -276,7 +232,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
   const firstDataReceivedRef = useRef(false)
 
   const [hasData, setHasData] = useState(false)
-  const [reconnectSsh, setReconnectSsh] = useState<(() => void) | null>(null)
+  const [restart, setRestart] = useState<(() => void) | null>(null)
   const renderCountRef = useRef(0)
   const updatePid = useSessionStore((s) => s.updatePid)
   const updateCwd = useSessionStore((s) => s.updateCwd)
@@ -519,39 +475,11 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
     }
 
 
-    let webglAddon: WebglAddon | null = null
-    let canvasAddon: CanvasAddon | null = null
     if (perfEnabled) perfMark('terminal:webgl-init')
-    if (visible) {
-      try {
-        if (webglUsable()) {
-          webglAddon = new WebglAddon()
-          term.loadAddon(webglAddon)
-        } else {
-          canvasAddon = new CanvasAddon()
-          term.loadAddon(canvasAddon)
-        }
-      } catch {
-        console.warn('GPU renderer failed to load, using built-in DOM renderer')
-      }
-    }
+    const renderer = createTerminalRenderer(term, container)
+    rendererRef.current = renderer
+    renderer.setVisible(visible)
     if (perfEnabled) perfMeasure('terminal:webgl-init', 'terminal:webgl-init')
-
-    if (webglAddon) {
-      atlasGuardRef.current = startWebglAtlasGuard(webglAddon, () => term.refresh(0, term.rows - 1))
-    }
-
-
-    if (!(window as any).__imageAddonPatchApplied) {
-      const _orig = HTMLCanvasElement.prototype.getContext
-      HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, options?: any) {
-        if (type === '2d' && options?.desynchronized) {
-          options = { ...options, desynchronized: false }
-        }
-        return _orig.call(this, type, options)
-      } as typeof HTMLCanvasElement.prototype.getContext
-      ;(window as any).__imageAddonPatchApplied = true
-    }
     if (perfEnabled) perfMark('terminal:image-addon-init')
     try {
       term.loadAddon(new ImageAddon())
@@ -570,57 +498,15 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       (error) => toast(`Failed to resize terminal: ${String(error)}`)
     )
     fitAddonRef.current = fitAddon
-    webglAddonRef.current = webglAddon
-    canvasAddonRef.current = canvasAddon
-
-
-    const onContextLost = (e: Event) => {
-      e.preventDefault()
-      if (contextLossTimerRef.current) clearTimeout(contextLossTimerRef.current)
-      contextLossTimerRef.current = setTimeout(() => {
-        contextLossTimerRef.current = null
-        webglPermanentlyLost = true
-        atlasGuardRef.current?.()
-        atlasGuardRef.current = null
-        try { webglAddonRef.current?.dispose() } catch {                        }
-        webglAddonRef.current = null
-        try {
-          const fallback = new CanvasAddon()
-          term.loadAddon(fallback)
-          canvasAddonRef.current = fallback
-        } catch {
-
-        }
-      }, 2000)
-    }
-    const onContextRestored = () => {
-      if (contextLossTimerRef.current) {
-        clearTimeout(contextLossTimerRef.current)
-        contextLossTimerRef.current = null
-      }
-      try {
-        if (webglAddonRef.current) {
-          try { webglAddonRef.current.dispose() } catch {                        }
-        }
-        const wgl = new WebglAddon()
-        term.loadAddon(wgl)
-        webglAddonRef.current = wgl
-        atlasGuardRef.current?.()
-        atlasGuardRef.current = startWebglAtlasGuard(wgl, () => term.refresh(0, term.rows - 1))
-      } catch {
-
-      }
-    }
-    container.addEventListener('webglcontextlost', onContextLost, true)
-    container.addEventListener('webglcontextrestored', onContextRestored, true)
 
 
     const probe = import.meta.env.MODE === 'benchmark' ? new PaneProbe(term, () => visibleRef.current) : null
     if (probe) benchmarkPanes.set(session.id, probe)
+    let runningShell = session.shell
     const osc7Disposable = registerOsc7Handler(term, session.id, (id, cwd) => {
       if (probe && !probe.readyAt) probe.readyAt = performance.now()
       updateCwd(id, cwd)
-
+      markShellReady(id, runningShell)
     })
     const navigationObserver = registerOmpFrameObserver(term, {
       visible: () => visibleRef.current && !document.hidden && container.getClientRects().length > 0,
@@ -644,17 +530,16 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
     })
 
 
-    ptyRetryCountRef.current = 0
-
+    const extractImages = createIipStreamExtractor()
     let effectDisposed = false
-    let sshRetries = 0
-    const offerSshReconnect = () => setReconnectSsh(() => () => {
-      sshRetries = 0
+    let retries = 0
+    const offerRestart = () => setRestart(() => () => {
+      retries = 0
       startPty()
       term.focus()
     })
     const startPty = () => {
-      setReconnectSsh(null)
+      setRestart(null)
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current)
         retryTimerRef.current = null
@@ -663,7 +548,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       cleanupExitRef.current?.()
       if (perfEnabled) perfMark('terminal:create-session-ipc-start')
       const generation = ++ptyGenerationRef.current
-
+      extractImages.discardPending()
       setIipItems([])
 
 
@@ -671,7 +556,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       const live = useSessionStore.getState().sessions?.find((s) => s.id === session.id) ?? sessionRef.current
       const createdSize = { cols: term.cols, rows: term.rows }
       let started = false
-      let sshConnectedAt = 0
+      let connectedAt = 0
       const pending: (() => void)[] = []
       const deliver = (action: () => void) => {
         if (!current()) return
@@ -684,41 +569,49 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
           setHasData(true)
           if (perfEnabled) perfMeasure('terminal:first-data', 'terminal:create-session-ipc-start')
         }
-        const extracted = iipExtractRef.current!(data)
+        const extracted = extractImages(data)
         const placeAll = () => {
           if (!current()) return
-          for (const image of extracted.images) placeIipImage(term, image)
+          if (extracted.images.length) {
+            const lines = cellAlignedLines(term.buffer.active)
+            for (const image of extracted.images) placeIipImage(term, image, lines)
+          }
           consumed?.()
         }
         if (extracted.out || consumed) term.write(extracted.out, placeAll)
         else placeAll()
       }
       const finish = () => {
+        if (!ptyCreatedRef.current) return
         ptyCreatedRef.current = false
+        updatePid(session.id, 0)
         ptyResizeRef.current?.reset(null)
+        setHasData(true)
         term.write('\r\n\x1b[90m[Process exited]\x1b[0m\r\n')
-
-        ptyRetryCountRef.current++
-        if (ptyRetryCountRef.current < PTY_MAX_RETRIES) {
-          retryTimerRef.current = setTimeout(() => startPty(), 500)
-        } else {
+        if (Date.now() - connectedAt >= STABLE_SESSION_MS) retries = 0
+        const delay = LOCAL_RESTART_DELAYS[retries++]
+        if (delay === undefined) {
           term.write('\x1b[90m[Auto-restart limit reached]\x1b[0m\r\n')
+          offerRestart()
+          return
         }
+        retryTimerRef.current = setTimeout(startPty, delay)
       }
       const finishSsh = (exitCode: number) => {
         ptyCreatedRef.current = false
+        updatePid(session.id, 0)
         ptyResizeRef.current?.reset(null)
         setHasData(true)
         if (exitCode !== SSH_TRANSPORT_LOST) {
           term.write(`\r\n\x1b[90m[SSH session ended (exit code ${exitCode})]\x1b[0m\r\n`)
-          offerSshReconnect()
+          offerRestart()
           return
         }
-        if (Date.now() - sshConnectedAt >= SSH_STABLE_CONNECTION_MS) sshRetries = 0
-        const delay = SSH_RECONNECT_DELAYS[sshRetries++]
+        if (Date.now() - connectedAt >= STABLE_SESSION_MS) retries = 0
+        const delay = SSH_RECONNECT_DELAYS[retries++]
         if (delay === undefined) {
           term.write('\r\n\x1b[90m[SSH connection lost. Auto-reconnect limit reached.]\x1b[0m\r\n')
-          offerSshReconnect()
+          offerRestart()
           return
         }
         term.write(`\r\n\x1b[90m[SSH connection lost. Reconnecting in ${delay / 1000}s…]\x1b[0m\r\n`)
@@ -728,22 +621,20 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
         if (!current()) return
         if (perfEnabled) perfMeasure('terminal:create-session-ipc', 'terminal:create-session-ipc-start')
         if (result.success && result.pid) {
-          updatePid(session.id, result.pid)
+          runningShell = result.resolvedShell?.kind ?? live.shell
+          updatePid(session.id, result.pid, result.resolvedShell)
           if (result.windowsPty) term.options.windowsPty = result.windowsPty
           ptyResizeRef.current?.reset(createdSize)
           ptyResizeRef.current?.request({ cols: term.cols, rows: term.rows })
           ptyCreatedRef.current = true
-          ptyRetryCountRef.current = 0
-          if (live.ssh) {
-            sshConnectedAt = Date.now()
-            sshWasConnected = true
-          }
+          connectedAt = Date.now()
+          if (live.ssh) sshWasConnected = true
         }
         started = true
         for (const action of pending.splice(0)) action()
         if (!result.success || !result.pid) {
           const message = result.error ?? 'unknown error'
-          if (live.ssh) offerSshReconnect()
+          offerRestart()
           toast(`Failed to start terminal: ${message}`)
           term.write(`\r\n\x1b[31m[Connection failed: ${message}]\x1b[0m\r\n`)
           setHasData(true)
@@ -793,8 +684,6 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
 
     return () => {
       effectDisposed = true
-      container.removeEventListener('webglcontextlost', onContextLost, true)
-      container.removeEventListener('webglcontextrestored', onContextRestored, true)
       container.removeEventListener('paste', onPaste, true)
       osc7Disposable.dispose()
       navigationObserver.dispose()
@@ -805,12 +694,6 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
         clearTimeout(retryTimerRef.current)
         retryTimerRef.current = null
       }
-      atlasGuardRef.current?.()
-      atlasGuardRef.current = null
-      if (contextLossTimerRef.current) {
-        clearTimeout(contextLossTimerRef.current)
-        contextLossTimerRef.current = null
-      }
       if (isComposing) unblockTextareaStyles()
       textarea?.removeEventListener('compositionstart', onCompositionStart)
       textarea?.removeEventListener('compositionend', onCompositionEnd)
@@ -820,52 +703,22 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
         probe.dispose()
         benchmarkPanes.delete(session.id)
       }
-      webglAddonRef.current?.dispose()
-      canvasAddonRef.current?.dispose()
+      rendererRef.current = null
+      renderer.dispose()
       ptyResizeRef.current?.dispose()
       ptyResizeRef.current = null
       term.dispose()
       termRef.current = null
+      termForIipRef.current = null
       fitAddonRef.current = null
-      webglAddonRef.current = null
-      canvasAddonRef.current = null
     }
   }, [session.id])
 
 
 
   useEffect(() => {
-    const term = termRef.current
-    if (!term) return
-
     outputLaneRef.current?.setVisible(visible)
-    if (visible) {
-      if (!webglAddonRef.current && !canvasAddonRef.current) {
-        try {
-          if (webglUsable()) {
-            const wgl = new WebglAddon()
-            term.loadAddon(wgl)
-            webglAddonRef.current = wgl
-            atlasGuardRef.current = startWebglAtlasGuard(wgl, () => term.refresh(0, term.rows - 1))
-          } else {
-            const fallback = new CanvasAddon()
-            term.loadAddon(fallback)
-            canvasAddonRef.current = fallback
-          }
-        } catch {
-
-        }
-      }
-    } else {
-
-      atlasGuardRef.current?.()
-      atlasGuardRef.current = null
-      if (webglAddonRef.current) {
-        try { webglAddonRef.current.dispose() } catch {                        }
-        webglAddonRef.current = null
-      }
-    }
-
+    rendererRef.current?.setVisible(visible)
   }, [visible])
 
 
@@ -874,7 +727,8 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
     if (visible) {
       navigationObserverRef.current?.refresh()
 
-      setTimeout(() => fitTerminal(!ptyCreatedRef.current), 10)
+      const timer = setTimeout(() => fitTerminal(!ptyCreatedRef.current), 10)
+      return () => clearTimeout(timer)
     }
   }, [visible, fitTerminal])
 
@@ -938,7 +792,8 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
 
   useEffect(() => {
     if (!termRef.current) return
-    setTimeout(() => fitTerminal(), 20)
+    const timer = setTimeout(() => fitTerminal(), 20)
+    return () => clearTimeout(timer)
   }, [fontFamily, fontSize, fitTerminal])
 
   return (
@@ -948,8 +803,8 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       style={{ opacity: opacity < 1 ? opacity : 1 }}
     >
       {!hasData && visible && <div className={styles.bootShimmer} aria-hidden="true" />}
-      {visible && reconnectSsh && (
-        <button type="button" className={styles.reconnectSsh} onClick={reconnectSsh}>Reconnect SSH</button>
+      {visible && restart && (
+        <button type="button" className={styles.reconnectSsh} onClick={restart}>{session.ssh ? 'Reconnect SSH' : 'Restart terminal'}</button>
       )}
       <IipOverlay
         items={iipItems.map((item) => {

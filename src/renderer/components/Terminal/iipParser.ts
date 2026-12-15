@@ -35,7 +35,7 @@ export interface IipExtractResult {
   images: IipImage[]
 }
 
-const MARKER = '\x1b]1337'
+const MARKER = '\x1b]1337;File='
 const HEADER_SCAN_LIMIT = 1024
 
 function firstTerminator(s: string, from: number): number {
@@ -47,10 +47,10 @@ function firstTerminator(s: string, from: number): number {
 }
 
 function partialMarkerSuffixLen(tail: string): number {
-  for (let len = Math.min(MARKER.length - 1, tail.length); len >= 1; len--) {
-    if (MARKER.startsWith(tail.slice(tail.length - len))) return len
-  }
-  return 0
+  const suffix = tail.slice(1 - MARKER.length)
+  const escape = suffix.lastIndexOf('\x1b')
+  if (escape === -1 || !MARKER.startsWith(suffix.slice(escape))) return 0
+  return suffix.length - escape
 }
 
                                                                     
@@ -234,11 +234,11 @@ export function fitIipToCells(
 
 
    
-export function createIipStreamExtractor(): (data: string) => IipExtractResult {
+export function createIipStreamExtractor() {
   let buf = ''
   let slotCount = 0
 
-  return (data: string): IipExtractResult => {
+  function extract(data: string): IipExtractResult {
     const images: IipImage[] = []
     if (buf === '' && data.indexOf(MARKER) === -1 && partialMarkerSuffixLen(data) === 0) {
       return { out: data, images }
@@ -268,21 +268,23 @@ export function createIipStreamExtractor(): (data: string) => IipExtractResult {
       out += combined.slice(pos, markerPos)
 
 
-      const fileAt = combined.indexOf('File=', markerPos)
-      const colon = combined.indexOf(':', markerPos)
-      if (fileAt === -1 || colon === -1 || colon < fileAt) {
-        const held = combined.slice(markerPos)
-        if (held.length > HEADER_SCAN_LIMIT) {
-          out += held
-          buf = ''
-        } else {
-          buf = held
+      const headerStart = markerPos + MARKER.length
+      const header = combined.slice(headerStart, markerPos + HEADER_SCAN_LIMIT + 1)
+      const colonOffset = header.indexOf(':')
+      const control = header.search(/[\x07\x1b]/)
+      if (colonOffset === -1 || (control !== -1 && control < colonOffset)) {
+        if (control === -1 && combined.length - markerPos <= HEADER_SCAN_LIMIT) {
+          buf = combined.slice(markerPos)
+          break
         }
-        break
+        out += MARKER
+        pos = headerStart
+        buf = ''
+        continue
       }
 
-      const fields = combined.slice(fileAt + 'File='.length, colon)
-      const payloadStart = colon + 1
+      const fields = header.slice(0, colonOffset)
+      const payloadStart = headerStart + colonOffset + 1
 
 
       const termIdx = firstTerminator(combined, payloadStart)
@@ -320,4 +322,7 @@ export function createIipStreamExtractor(): (data: string) => IipExtractResult {
 
     return { out, images }
   }
+
+  extract.discardPending = () => { buf = '' }
+  return extract
 }

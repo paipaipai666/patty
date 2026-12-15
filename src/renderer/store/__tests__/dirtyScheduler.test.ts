@@ -85,6 +85,7 @@ describe('flushNow', () => {
         })
     )
     let flushed = false
+    markDirty()
     const flush = Promise.resolve(flushNow()).then(() => {
       flushed = true
     })
@@ -114,7 +115,7 @@ describe('flushNow', () => {
     vi.advanceTimersByTime(1000)
     expect(builder).toHaveBeenCalledTimes(1)
   })
-  it('flushes state immediately via the builder', () => {
+  it('does not submit an untouched layout on close', async () => {
     const builder = vi.fn((): PersistedState | null => ({
       sessions: [],
       collections: [],
@@ -125,9 +126,35 @@ describe('flushNow', () => {
       activeWorkspaceId: null
     }))
     configureDirtyScheduler(builder)
-    flushNow()
-    expect(builder).toHaveBeenCalledTimes(1)
-    expect(mockStateSave).toHaveBeenCalled()
+    await flushNow()
+    expect(mockStateSave).not.toHaveBeenCalled()
+  })
+
+  it('keeps failed writes dirty and retries the latest changes on close', async () => {
+    const state = { sessions: [], collections: [], activeSessionId: null, sidebarVisible: true, sidebarWidth: 220, workspaces: [], activeWorkspaceId: null }
+    configureDirtyScheduler(() => state)
+    mockStateSave.mockRejectedValueOnce(new Error('disk full'))
+    markDirty()
+    await expect(flushNow()).rejects.toThrow('disk full')
+    await flushNow()
+    await flushNow()
+    expect(mockStateSave).toHaveBeenCalledTimes(2)
+  })
+
+  it('waits for a pending autosave and serializes edits made while it was writing', async () => {
+    let width = 220
+    configureDirtyScheduler(() => ({ sessions: [], collections: [], activeSessionId: null, sidebarVisible: true, sidebarWidth: width, workspaces: [], activeWorkspaceId: null }))
+    let finish!: () => void
+    mockStateSave.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+    markDirty()
+    vi.advanceTimersByTime(1000)
+    width = 350
+    markDirty()
+    const closing = flushNow()
+    expect(mockStateSave).toHaveBeenCalledTimes(1)
+    finish()
+    await closing
+    expect(mockStateSave.mock.calls.map(([saved]) => saved.sidebarWidth)).toEqual([220, 350])
   })
 
   it('does not permanently stall persistence when a flush fires before the builder is configured', async () => {

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { toast } from '../../../store/toastStore'
-import type { AppSettings, CustomTheme } from '../../../../shared/settingsTypes'
+import type { CustomTheme } from '../../../../shared/settingsTypes'
+import type { SettingsStore } from '../../../store/settingsStore'
 import {
   createDefaultCustomTheme,
   UI_COLOR_LABELS,
@@ -11,10 +12,7 @@ import { Dropdown } from '../../App/Dropdown'
 import { ThemePicker } from '../ThemePicker'
 import styles from '../SettingsModal.module.css'
 
-export interface SectionProps {
-  settings: AppSettings
-  updateSetting: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => Promise<void>
-}
+export type SectionProps = Pick<SettingsStore, 'settings' | 'updateSetting'>
 
 const FALLBACK_FONTS = [
   'Cascadia Code',

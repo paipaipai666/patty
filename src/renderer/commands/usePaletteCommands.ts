@@ -3,7 +3,7 @@ import { useSettingsStore } from '../store/settingsStore'
 import { getFocusedSessionId, useWorkspaceStore } from '../store/workspaceStore'
 import { selectSession, createSshTerminal } from '../store/sessionLifecycle'
 import { collectionNames, nextAttentionSessionId } from '../components/Sidebar/sessionQuery'
-import { sessionLocation, sessionTool } from '../utils/sessionPresentation'
+import { sessionLocation, sessionShell, sessionTool } from '../utils/sessionPresentation'
 import { BUILTIN_THEMES } from '../styles/themes'
 import type { AppCommand, CommandFocus } from './applicationCommands'
 import { SHELL_LABELS } from '../../shared/settingsTypes'
@@ -64,7 +64,7 @@ export function usePaletteCommands(shortcutCommands: AppCommand[], pickFolder: (
   const sessionCommands: AppCommand[] = sessions.map(session => ({
     id: `session:${session.id}`, label: `Switch to ${session.title}`, group: 'Sessions',
     description: `${sessionTool(session)} · ${sessionLocation(session)}`,
-    keywords: `切换 会话 ${session.cwd} ${session.shell} ${session.ssh?.host ?? ''} ${session.ssh?.user ?? ''} ${session.ssh?.port ?? ''} ${SHELL_LABELS[session.shell]} ${collectionNames(session.collectionId, collectionIndex).join(' ')}`,
+    keywords: `切换 会话 ${session.cwd} ${sessionShell(session)} ${session.ssh?.host ?? ''} ${session.ssh?.user ?? ''} ${session.ssh?.port ?? ''} ${SHELL_LABELS[sessionShell(session)]} ${collectionNames(session.collectionId, collectionIndex).join(' ')}`,
     run: () => {
       if (!useSessionStore.getState().sessions.some(item => item.id === session.id)) return 'previous'
       selectSession(session.id)

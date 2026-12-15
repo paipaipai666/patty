@@ -20,6 +20,8 @@ vi.stubGlobal('window', {
 
 vi.mock('../dirtyScheduler', () => ({ markDirty: vi.fn() }))
 
+import { Terminal } from '@xterm/xterm'
+import { registerOsc7Handler } from '../../utils/osc7Handler'
 import { useSessionStore } from '../sessionStore'
 import { useWorkspaceStore, getFocusedSessionId } from '../workspaceStore'
 import {
@@ -111,6 +113,22 @@ describe('createTerminalSplit', () => {
     })
     expect(getFocusedSessionId()).toBe(id)
     expect(useWorkspaceStore.getState().workspaces).toHaveLength(1)
+  })
+
+  it('inherits the literal CMD directory after a split OSC 7 prompt', async () => {
+    const base = createTerminal({ shell: 'cmd' })
+    const terminal = new Terminal({ allowProposedApi: true })
+    const cwd = 'D:\\中文 路径\\demo%20project'
+    const write = (chunk: string) => new Promise<void>(done => terminal.write(chunk, done))
+    try {
+      registerOsc7Handler(terminal, base, useSessionStore.getState().updateCwd)
+      await write('\x1b]7;file://MY-PC/' + cwd.slice(0, -9))
+      await write(cwd.slice(-9) + '\x1b\\')
+      const split = createTerminalSplit('vertical')
+      expect(useSessionStore.getState().sessions.find(s => s.id === split)?.cwd).toBe(cwd)
+    } finally {
+      terminal.dispose()
+    }
   })
 
   it('inherits the focused session cwd and shell, and focuses the new leaf', () => {

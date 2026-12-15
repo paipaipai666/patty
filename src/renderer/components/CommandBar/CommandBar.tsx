@@ -1,5 +1,5 @@
-import { useState, useMemo, useRef } from 'react'
-import { useSessionStore } from '../../store/sessionStore'
+import { useState, useMemo, useRef, useEffect } from 'react'
+import { useSessionStore, type TerminalSession } from '../../store/sessionStore'
 import { useWorkspaceStore, getFocusedSessionId } from '../../store/workspaceStore'
 import styles from './CommandBar.module.css'
 
@@ -30,18 +30,46 @@ function pushHistory(cmd: string) {
   }
 }
 
+interface CommandDraft {
+  value: string
+  histIdx: number | null
+  draft: string
+}
+
+const emptyDraft: CommandDraft = { value: '', histIdx: null, draft: '' }
+
+function draftKey({ id, ssh }: TerminalSession) {
+  return JSON.stringify([id, ssh?.host, ssh?.user, ssh?.port, ssh?.identityFile])
+}
+
 export function CommandBar({ onClose }: { onClose?: () => void } = {}) {
+  const sessionId = useWorkspaceStore(() => getFocusedSessionId())
+  const sessions = useSessionStore(state => state.sessions)
+  const session = sessions.find(item => item.id === sessionId && item.shell === 'ssh')
+  const key = session ? draftKey(session) : null
+  const [drafts, setDrafts] = useState(() => new Map<string, CommandDraft>())
+  const composing = useRef<string | null>(null)
+  useEffect(() => {
+    composing.current = null
+  }, [key])
+  useEffect(() => {
+    setDrafts(previous => {
+      if (!previous.size) return previous
+      const live = new Set(sessions.filter(item => item.shell === 'ssh').map(draftKey))
+      const kept = new Map([...previous].filter(([key]) => live.has(key)))
+      return kept.size === previous.size ? previous : kept
+    })
+  }, [sessions])
 
-  useWorkspaceStore((s) => s.workspaces)
-  useWorkspaceStore((s) => s.activeWorkspaceId)
-  const sessionId = getFocusedSessionId()
-  const session = useSessionStore((s) => s.sessions.find((x) => x.id === sessionId))
-
-  const [value, setValue] = useState('')
-  const composing = useRef(false)
-
-  const [histIdx, setHistIdx] = useState<number | null>(null)
-  const [draft, setDraft] = useState('')
+  const { value, histIdx, draft } = (key && drafts.get(key)) || emptyDraft
+  const update = (patch: Partial<CommandDraft>) => {
+    if (!key) return
+    setDrafts(previous => {
+      const next = new Map(previous)
+      next.set(key, { ...(previous.get(key) ?? emptyDraft), ...patch })
+      return next
+    })
+  }
 
   const ghost = useMemo(() => {
     if (!value || histIdx !== null) return ''
@@ -52,25 +80,25 @@ export function CommandBar({ onClose }: { onClose?: () => void } = {}) {
       }
     }
     return ''
-  }, [value, histIdx])
+  }, [value, histIdx, key])
 
-  if (!session || session.shell !== 'ssh') return null
+  if (!session || !key) return null
 
   const send = () => {
-    if (composing.current) return
+    if (composing.current === key || getFocusedSessionId() !== session.id) return
+    const live = useSessionStore.getState().sessions.find(item => item.id === session.id)
+    if (!live?.pid || live.shell !== 'ssh' || !live.ssh || draftKey(live) !== key) return
     const cmd = value.replace(/[\r\n]+/g, ' ').trim()
     if (!cmd) return
 
     window.terminalAPI.write(session.id, cmd + '\r')
     useSessionStore.getState().markAgentRead(session.id)
     pushHistory(cmd)
-    setValue('')
-    setHistIdx(null)
-    setDraft('')
+    update(emptyDraft)
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (composing.current || e.nativeEvent.isComposing) return
+    if (composing.current === key || e.nativeEvent.isComposing) return
     const history = loadHistory()
     if (e.key === 'Enter') {
       e.preventDefault()
@@ -80,26 +108,23 @@ export function CommandBar({ onClose }: { onClose?: () => void } = {}) {
     if (e.key === 'Tab') {
       if (ghost) {
         e.preventDefault()
-        setValue(value + ghost)
+        update({ value: value + ghost })
       }
       return
     }
     if (e.key === 'ArrowRight' && ghost && e.currentTarget.selectionStart === value.length) {
       e.preventDefault()
-      setValue(value + ghost)
+      update({ value: value + ghost })
       return
     }
     if (e.key === 'ArrowUp') {
       e.preventDefault()
       if (history.length === 0) return
       if (histIdx === null) {
-        setDraft(value)
         const next = history.length - 1
-        setHistIdx(next)
-        setValue(history[next])
+        update({ draft: value, histIdx: next, value: history[next] })
       } else if (histIdx > 0) {
-        setHistIdx(histIdx - 1)
-        setValue(history[histIdx - 1])
+        update({ histIdx: histIdx - 1, value: history[histIdx - 1] })
       }
       return
     }
@@ -107,12 +132,9 @@ export function CommandBar({ onClose }: { onClose?: () => void } = {}) {
       e.preventDefault()
       if (histIdx === null) return
       if (histIdx < history.length - 1) {
-        setHistIdx(histIdx + 1)
-        setValue(history[histIdx + 1])
+        update({ histIdx: histIdx + 1, value: history[histIdx + 1] })
       } else {
-
-        setHistIdx(null)
-        setValue(draft)
+        update({ histIdx: null, value: draft })
       }
       return
     }
@@ -130,6 +152,7 @@ export function CommandBar({ onClose }: { onClose?: () => void } = {}) {
       <span className={styles.prompt}>&gt;_</span>
       <div className={styles.inputWrap}>
         <input
+          key={key}
           type="text"
           className={styles.input}
           value={value}
@@ -137,12 +160,9 @@ export function CommandBar({ onClose }: { onClose?: () => void } = {}) {
           aria-label="SSH command input"
           spellCheck={false}
           autoComplete="off"
-          onChange={(e) => {
-            setValue(e.target.value)
-            setHistIdx(null)
-          }}
-          onCompositionStart={() => { composing.current = true }}
-          onCompositionEnd={() => { composing.current = false }}
+          onChange={(e) => update({ value: e.target.value, histIdx: null })}
+          onCompositionStart={() => { composing.current = key }}
+          onCompositionEnd={() => { composing.current = null }}
           onKeyDown={handleKeyDown}
         />
         {ghost && (
@@ -152,7 +172,7 @@ export function CommandBar({ onClose }: { onClose?: () => void } = {}) {
           </div>
         )}
       </div>
-      <button type="button" className={styles.sendBtn} onClick={send} aria-label="Send command" title="Send command">
+      <button type="button" className={styles.sendBtn} disabled={!session.pid} onClick={send} aria-label="Send command" title={session.pid ? 'Send command' : 'Waiting for SSH connection'}>
         <svg width="12" height="12" viewBox="0 0 12 12">
           <path d="M1 6H11M7 2L11 6L7 10" stroke="currentColor" fill="none" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
         </svg>

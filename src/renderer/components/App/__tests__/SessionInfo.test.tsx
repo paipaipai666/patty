@@ -35,6 +35,21 @@ it('shows independent program details as plain text while Hook status remains au
   expect(dialog?.textContent).toContain('StatusWaiting for answer')
 })
 
+it('shows the actual local shell and preserves the requested shell as a preference', async () => {
+  const shell = { kind: 'powershell', executable: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', fallbackReason: 'notFoundOnPath' } as const
+  useSessionStore.setState({ sessions: [{ id: 'local', title: 'Local', shell: 'pwsh', cwd: 'C:\\', color: 'blue', pid: 0, createdAt: 1, collectionId: null }] })
+  useSessionStore.getState().updatePid('local', 123, shell)
+  await act(async () => root.render(<SessionInfo sessionId="local" onClose={vi.fn()} />))
+  const dialog = document.querySelector('[role="dialog"]')!
+  expect(dialog.textContent).toContain('ToolWindows PowerShellShellWindows PowerShell')
+  expect(dialog.textContent).toContain('Requested shellPowerShell 7')
+  expect(dialog.textContent).toContain('pwsh.exe was not found on PATH.')
+  expect(dialog.textContent).toContain(shell.executable)
+  expect(useSessionStore.getState().sessions[0].shell).toBe('pwsh')
+  act(() => useSessionStore.getState().updatePid('local', 0))
+  expect(dialog.textContent).not.toContain(shell.executable)
+})
+
 it('shows live command duration and preserves unknown results instead of showing success', async () => {
   commandState.mockResolvedValue({ runId: '1', revision: 1, status: 'running', elapsedMs: 250 })
   await act(async () => root.render(<SessionInfo sessionId="remote" onClose={vi.fn()} />))
