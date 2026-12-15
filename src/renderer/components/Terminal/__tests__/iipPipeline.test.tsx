@@ -59,6 +59,30 @@ vi.mock('@xterm/xterm', () => {
       MockTerminal.instances.push(this)
     }
 
+    type = 'normal'
+    markers = new Set<{ line: number; isDisposed: boolean; dispose(): void }>()
+    registerMarker(offset: number) {
+      const marker = {
+        line: this.baseY + this.cursorY + offset,
+        isDisposed: false,
+        dispose: () => {
+          this.markers.delete(marker)
+          marker.line = -1
+          marker.isDisposed = true
+        }
+      }
+      this.markers.add(marker)
+      return marker
+    }
+    trim(count: number) {
+      this.lines.splice(0, count)
+      this.viewportY = this.baseY
+      for (const marker of this.markers) {
+        marker.line -= count
+        if (marker.line < 0) marker.dispose()
+      }
+      for (const cb of this.scrollCallbacks) cb()
+    }
     get buffer() {
       return { active: this }
     }
@@ -87,9 +111,19 @@ vi.mock('@xterm/xterm', () => {
       this.renderCallbacks.push(cb)
       return { dispose() {} }
     }
+    resizeCallbacks = new Set<() => void>()
+    onResize(cb: () => void) {
+      this.resizeCallbacks.add(cb)
+      return { dispose: () => this.resizeCallbacks.delete(cb) }
+    }
+    parsedCallbacks = new Set<() => void>()
+    onWriteParsed(cb: () => void) {
+      this.parsedCallbacks.add(cb)
+      return { dispose: () => this.parsedCallbacks.delete(cb) }
+    }
     onScroll(cb: () => void) {
       this.scrollCallbacks.push(cb)
-      return { dispose() {} }
+      return { dispose: () => { this.scrollCallbacks = this.scrollCallbacks.filter(fn => fn !== cb) } }
     }
     attachCustomKeyEventHandler() {
       return { dispose() {} }
@@ -139,6 +173,7 @@ vi.mock('@xterm/xterm', () => {
         i += text.length
       }
       cb?.()
+      for (const parsed of this.parsedCallbacks) parsed()
     }
 
     private lineFeed() {
@@ -219,6 +254,9 @@ const PNG_B64 = 'iVBORw0KGgo'
 const ERASE_PATTERN = /\x1b\[1X/
 
 interface FakeTerminal {
+  resizeCallbacks: Set<() => void>
+  trim(count: number): void
+  markers: { size: number }
   length: number
   getLine(index: number): unknown
   writes: string[]
@@ -329,6 +367,101 @@ afterEach(() => {
 })
 
 describe('IIP overlay placement against emoji rows', () => {
+  it('locates a single image near the cursor without reading old scrollback', async () => {
+    const { root } = await mount()
+    act(() => onDataCallback!('old\r\n'.repeat(5000)))
+    const term = latestTerminal()
+    term.viewportY = 0
+    const read = vi.spyOn(term, 'getLine')
+    act(() => onDataCallback!(`😀${frame(PNG_B64)}`))
+    expect(lastOverlayItems()[0]).toMatchObject({ slotRow: 5000, slotCol: 2, bufferY: 5000 })
+    expect(read.mock.calls.length).toBeLessThanOrEqual(3)
+    expect(read.mock.calls.every(([row]) => row >= 4999)).toBe(true)
+    act(() => root.unmount())
+  })
+
+  it('keeps a reserved block and a slot scrolled out by the same write', async () => {
+    const { root } = await mount()
+    act(() => onDataCallback!('old\r\n'.repeat(5000)))
+    const read = vi.spyOn(latestTerminal(), 'getLine')
+    const block = frame(PNG_B64).replace('height=1', 'height=3')
+    act(() => onDataCallback!(`\r\n\r\n   ${block}${'\r\nmore'.repeat(40)}`))
+    expect(lastOverlayItems()[0]).toMatchObject({ slotRow: 5002, slotCol: 3, bufferY: 5000, col: 0 })
+    expect(read.mock.calls.length).toBeLessThanOrEqual(45)
+    act(() => root.unmount())
+  })
+
+  it('ignores an old matching private glyph and preserves a repeated image at a distant slot', async () => {
+    const { root } = await mount()
+    act(() => onDataCallback!(`\ue000\r\n${'old\r\n'.repeat(120)}${frame(PNG_B64)}`))
+    act(() => onDataCallback!(`${'\r\nmore'.repeat(120)}${frame(PNG_B64)}`))
+    expect(lastOverlayItems().map(item => [item.slotRow, item.slotCol])).toEqual([[121, 0], [241, 4]])
+    act(() => root.unmount())
+  })
+
+  it('rechecks a moved slot on decode and drops the image if the slot was erased', async () => {
+    const pending: FakeImage[] = []
+    vi.stubGlobal('Image', class extends FakeImage {
+      set src(_value: string) { pending.push(this) }
+    })
+    const { root } = await mount()
+    act(() => onDataCallback!(frame(PNG_B64) + frame(PNG_B64)))
+    act(() => onDataCallback!('\rxx\ue000'))
+    act(() => {
+      for (const image of pending) image.onload?.()
+    })
+    expect(lastOverlayItems()).toHaveLength(1)
+    expect(lastOverlayItems()[0]).toMatchObject({ slotRow: 0, slotCol: 2, col: 2 })
+    act(() => root.unmount())
+  })
+
+  it('keeps a decoded image aligned after scrollback trims and releases its marker on erasure', async () => {
+    const { root } = await mount()
+    const term = latestTerminal()
+    act(() => onDataCallback!('old\r\n'.repeat(5023) + '中ab' + frame(PNG_B64)))
+    act(() => {
+      onDataCallback!('\r\nmore\r\nmore')
+      term.trim(2)
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(lastOverlayItems()[0]).toMatchObject({ row: 21, col: 3 })
+    expect(term.markers.size).toBe(1)
+    act(() => {
+      onDataCallback!('\r\n'.repeat(5022))
+      term.trim(5022)
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(lastOverlayItems()).toHaveLength(0)
+    expect(term.markers.size).toBe(0)
+    act(() => onDataCallback!(frame(PNG_B64)))
+    expect(term.markers.size).toBe(1)
+    act(() => onDataCallback!('\rx'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(lastOverlayItems()).toHaveLength(0)
+    expect(term.markers.size).toBe(0)
+    act(() => onDataCallback!(frame(PNG_B64)))
+    act(() => root.unmount())
+    expect(term.markers.size).toBe(0)
+  })
+
+  it('updates a decoded image when resize reflows its line and stops checking at rest', async () => {
+    const { root } = await mount()
+    const term = latestTerminal()
+    act(() => onDataCallback!('ab' + frame(PNG_B64)))
+    act(() => {
+      onDataCallback!('\rxxx\r\n\ue000')
+      for (const cb of term.resizeCallbacks) cb()
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(lastOverlayItems()[0]).toMatchObject({ row: 1, col: 0, slotRow: 1, slotCol: 0 })
+    expect(term.markers.size).toBe(1)
+    const reads = vi.spyOn(term, 'getLine')
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(reads).not.toHaveBeenCalled()
+    act(() => root.unmount())
+    expect(term.markers.size).toBe(0)
+  })
+
   it('reads the buffer only once for a group of images and preserves their individual anchors', async () => {
     const { root } = await mount()
     const term = latestTerminal()

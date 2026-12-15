@@ -13,14 +13,17 @@ import { useSettingsStore } from '../../store/settingsStore'
 import { getThemeColors } from '../../styles/themes'
 import { perfMark, perfMeasure } from '../../../shared/perf'
 import styles from './Terminal.module.css'
-import { cellAlignedLines, createIipStreamExtractor, findIipSlot, fitIipToCells } from './iipParser'
+import { captureIipSlots, createIipStreamExtractor, fitIipToCells } from './iipParser'
 import type { CellSize, IipImage } from './iipParser'
 import {
   buildSlotEraseSequence,
   commitIipPlacement,
   FALLBACK_CELL_SIZE,
+  hasLiveSlot,
   isStaleIipGeneration,
+  liveSlotRow,
   readCellSize,
+  reflowIipSlots,
   resolveAnchor,
   type IipOverlayItem
 } from './iipAnchor'
@@ -82,75 +85,86 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
 
 
   const iipItemsRef = useRef(iipItems)
-  iipItemsRef.current = iipItems
-  useEffect(() => {
-    if (iipItems.length === 0) return
-    let raf = 0
-    let last = ''
-    let lastBufLen = -1
-    const slotMisses: Record<number, number> = {}
-
-    const w = window as unknown as { __iipLiveBaseY?: number; __iipTick?: number }
-    const tick = () => {
-      const term = termForIipRef.current
-      const buf = term?.buffer.active
-      const baseY = buf?.baseY ?? 0
-      const top = term?.element?.querySelector('.xterm-viewport')?.scrollTop ?? 0
-      w.__iipLiveBaseY = baseY
-      const key = `${baseY}:${top}`
-      if (key !== last) {
-        last = key
-        w.__iipTick = Date.now()
-        setIipScrollTick((t) => t + 1)
-      }
-      if (term && buf) {
-        if (buf.length < lastBufLen) {
-
-          lastBufLen = buf.length
-          for (const k of Object.keys(slotMisses)) delete slotMisses[Number(k)]
-          setIipItems([])
-        } else {
-          lastBufLen = buf.length
-          const items = iipItemsRef.current
-          const aliveIds: Record<number, true> = {}
-          for (const it of items) aliveIds[it.id] = true
-          for (const k of Object.keys(slotMisses)) {
-            if (!aliveIds[Number(k)]) delete slotMisses[Number(k)]
-          }
-          const deadIds: Record<number, true> = {}
-          for (const it of items) {
-            if (it.fromSlot !== true || it.slotRow < 0) continue
-            const line = buf.getLine(it.slotRow)
-            const alive =
-              !!line && it.slotCol < line.length && line.getCell(it.slotCol)?.getChars() === it.slot
-            if (alive) {
-              delete slotMisses[it.id]
-            } else {
-              slotMisses[it.id] = (slotMisses[it.id] ?? 0) + 1
-              if (slotMisses[it.id] >= 3) deadIds[it.id] = true
-            }
-          }
-          if (Object.keys(deadIds).length > 0) {
-            setIipItems((prev) => prev.filter((x) => !deadIds[x.id]))
-          }
-        }
-      }
-      raf = requestAnimationFrame(tick)
+  const pendingMarkers = useRef(new Set<NonNullable<IipOverlayItem['marker']>>())
+  const replaceImages = useCallback((items: IipOverlayItem[]) => {
+    const retained = new Set(items.map(item => item.marker))
+    for (const { marker } of iipItemsRef.current) {
+      if (marker && !retained.has(marker)) marker.dispose()
     }
-    raf = requestAnimationFrame(tick)
-    const vp = termForIipRef.current?.element?.querySelector('.xterm-viewport')
-    const onScroll = () => setIipScrollTick((t) => t + 1)
-    vp?.addEventListener('scroll', onScroll, { passive: true })
+    iipItemsRef.current = items
+    setIipItems(items)
+  }, [])
+  const releaseImages = useCallback(() => {
+    for (const marker of pendingMarkers.current) marker.dispose()
+    pendingMarkers.current.clear()
+    for (const item of iipItemsRef.current) item.marker?.dispose()
+    iipItemsRef.current = []
+  }, [])
+  const hasIipItems = iipItems.length > 0
+  useEffect(() => {
+    const term = termForIipRef.current
+    if (!term || !hasIipItems) return
+    let raf = 0
+    let resized = false
+    let previousLength = term.buffer.active.length
+    let previousBuffer = term.buffer.active
+    const misses = new WeakMap<IipOverlayItem, number>()
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(check)
+    }
+    const check = () => {
+      raf = 0
+      const buf = term.buffer.active
+      const reset = previousBuffer === buf && buf.length < previousLength
+      previousLength = buf.length
+      previousBuffer = buf
+      const items = resized ? reflowIipSlots(term, iipItemsRef.current) : iipItemsRef.current
+      resized = false
+      const kept = items.filter(item => {
+        if (item.buffer !== buf) return item.buffer?.type === 'normal' && !item.marker?.isDisposed
+        if (!item.fromSlot) return !reset
+        if (item.marker?.isDisposed) return false
+        if (hasLiveSlot(item)) {
+          misses.delete(item)
+          return true
+        }
+        const count = (misses.get(item) ?? 0) + 1
+        if (count >= 3) return false
+        misses.set(item, count)
+        schedule()
+        return true
+      })
+      if (items !== iipItemsRef.current || kept.length !== items.length) replaceImages(kept)
+    }
+    const refresh = () => {
+      const debug = window as unknown as { __iipLiveBaseY?: number; __iipTick?: number }
+      debug.__iipLiveBaseY = term.buffer.active.baseY
+      debug.__iipTick = Date.now()
+      schedule()
+      setIipScrollTick(t => t + 1)
+    }
+    const resize = () => {
+      resized = true
+      refresh()
+    }
+    const subscriptions = [
+      term.onWriteParsed?.(schedule), term.onScroll(refresh),
+      term.onResize?.(resize), term.buffer.onBufferChange?.(resize)
+    ]
+    const vp = term.element?.querySelector('.xterm-viewport')
+    vp?.addEventListener('scroll', refresh, { passive: true })
+    refresh()
     return () => {
       cancelAnimationFrame(raf)
-      vp?.removeEventListener('scroll', onScroll)
+      for (const sub of subscriptions) sub?.dispose()
+      vp?.removeEventListener('scroll', refresh)
     }
-  }, [iipItems.length])
+  }, [hasIipItems, replaceImages, session.id])
 
 
 
      
-  const placeIipImage = (term: Terminal, image: IipImage, lines: readonly string[]) => {
+  const placeIipImage = (term: Terminal, image: IipImage, snapshot: ReturnType<typeof captureIipSlots>) => {
     const key =
       image.payloadBase64.length +
       ':' +
@@ -161,12 +175,25 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
     const generation = ptyGenerationRef.current
     const buf = term.buffer.active
 
-    const hit = findIipSlot(lines, image.slot)
-    const cursorAbs = buf.baseY + buf.cursorY
-
+    const initial = snapshot.hits.get(image.slot)
+    const marker = initial && buf.type === 'normal' ? term.registerMarker(initial.row - snapshot.cursorAbs) : undefined
+    if (marker) pendingMarkers.current.add(marker)
+    const finishDecode = () => {
+      const row = marker?.line
+      if (marker) pendingMarkers.current.delete(marker)
+      marker?.dispose()
+      if (row === -1 || termForIipRef.current !== term ||
+          isStaleIipGeneration(generation, ptyGenerationRef.current) || term.buffer.active !== buf) return
+      if (!initial || buf.getLine(initial.row)?.getCell(initial.col)?.getChars() === image.slot) return snapshot
+      const moved = captureIipSlots(buf, [image], row ?? 0)
+      return moved.hits.has(image.slot) ? moved : undefined
+    }
     const el = new Image()
     el.onload = () => {
-      if (isStaleIipGeneration(generation, ptyGenerationRef.current)) return
+      const placement = finishDecode()
+      if (!placement) return
+      const { hits, lines, cursorAbs } = placement
+      const hit = hits.get(image.slot) ?? null
       const measured = readCellSize(term)
       const cell = measured ?? cellSizeRef.current
       if (measured) applyCellSize(measured)
@@ -186,10 +213,12 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
         baseY: term.buffer.active.baseY,
         topY: anchor.topY,
       }
-      setIipItems((prevItems) =>
+      replaceImages(
         commitIipPlacement(
-          prevItems,
+          iipItemsRef.current,
           {
+            buffer: buf,
+            marker: hit && buf.type === 'normal' ? term.registerMarker(hit.row - buf.baseY - buf.cursorY) : undefined,
             id: 0,
             key,
             dataUrl: image.dataUrl,
@@ -202,15 +231,13 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
             rows: fit.rows,
             cols: fit.cols,
           },
-          lines
+          hasLiveSlot
         )
       )
     }
     el.onerror = () => {
-      if (isStaleIipGeneration(generation, ptyGenerationRef.current)) return
+      const hit = finishDecode()?.hits.get(image.slot)
       if (!hit) return
-      const planted = buf.getLine(hit.row)?.getCell(hit.col)?.getChars()
-      if (planted !== image.slot) return
       const erase = buildSlotEraseSequence(hit, {
         topY: buf.viewportY,
         rows: term.rows,
@@ -349,9 +376,6 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
     }
     if (typeof (term as unknown as { onRender?: unknown }).onRender === 'function') {
       ;(term as unknown as { onRender: (cb: () => void) => unknown }).onRender(bumpIip)
-    }
-    if (typeof term.onScroll === 'function') {
-      term.onScroll(bumpIip)
     }
     if (perfEnabled) perfMeasure('terminal:xterm-construct', 'terminal:xterm-construct')
 
@@ -549,6 +573,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       if (perfEnabled) perfMark('terminal:create-session-ipc-start')
       const generation = ++ptyGenerationRef.current
       extractImages.discardPending()
+      releaseImages()
       setIipItems([])
 
 
@@ -570,11 +595,16 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
           if (perfEnabled) perfMeasure('terminal:first-data', 'terminal:create-session-ipc-start')
         }
         const extracted = extractImages(data)
+        const before = extracted.images.length ? term.buffer.active : undefined
+        const start = before?.type === 'normal' && before.baseY > 0 ? term.registerMarker(-before.cursorY) : undefined
         const placeAll = () => {
+          const firstRow = start && !start.isDisposed ? start.line : 0
+          start?.dispose()
           if (!current()) return
           if (extracted.images.length) {
-            const lines = cellAlignedLines(term.buffer.active)
-            for (const image of extracted.images) placeIipImage(term, image, lines)
+            const buf = term.buffer.active
+            const snapshot = captureIipSlots(buf, extracted.images, buf === before ? firstRow : 0)
+            for (const image of extracted.images) placeIipImage(term, image, snapshot)
           }
           consumed?.()
         }
@@ -707,6 +737,7 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
       renderer.dispose()
       ptyResizeRef.current?.dispose()
       ptyResizeRef.current = null
+      releaseImages()
       term.dispose()
       termRef.current = null
       termForIipRef.current = null
@@ -807,11 +838,10 @@ export function TerminalPane({ session, visible, onUsed }: TerminalPaneProps) {
         <button type="button" className={styles.reconnectSsh} onClick={restart}>{session.ssh ? 'Reconnect SSH' : 'Restart terminal'}</button>
       )}
       <IipOverlay
-        items={iipItems.map((item) => {
+        items={iipItems.filter(item => item.buffer === termForIipRef.current?.buffer.active && !item.marker?.isDisposed).map(item => {
           void iipScrollTick
-
-          const viewportY = termForIipRef.current?.buffer.active.viewportY ?? 0
-          return { ...item, row: item.bufferY - viewportY }
+          const viewportY = item.buffer?.viewportY ?? 0
+          return { ...item, row: item.bufferY + liveSlotRow(item) - item.slotRow - viewportY }
         })}
         cell={cellSize}
         originX={0}

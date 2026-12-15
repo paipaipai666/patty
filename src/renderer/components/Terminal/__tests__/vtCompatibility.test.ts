@@ -2,7 +2,7 @@ import { Terminal } from '@xterm/xterm'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { registerOsc7Handler } from '../../../utils/osc7Handler'
-import { cellAlignedLines, createIipStreamExtractor, findIipSlot } from '../iipParser'
+import { captureIipSlots, cellAlignedLines, createIipStreamExtractor, findIipSlot } from '../iipParser'
 import { createIIPStreamPatcher } from '../iipStreamPatcher'
 import programStatusFixtures from '../../../../shared/__fixtures__/program-status.json'
 
@@ -54,6 +54,43 @@ describe('terminal protocol compatibility with real xterm', () => {
     const row = terminal.buffer.active.getLine(0)
     expect([0, 1, 2, 3, 4].map((col) => row?.getCell(col)?.getWidth())).toEqual([2, 0, 2, 0, 1])
     expect(terminal.buffer.active.cursorX).toBe(5)
+  })
+
+  it('finds image cells after wrapping, cursor movement, scrollback trim and reflow', async () => {
+    const images = [{ slot: '\ue000' }, { slot: '\ue001' }]
+    await write('row\r\n'.repeat(20))
+    const start = terminal.registerMarker(-terminal.buffer.active.cursorY)
+    await write(`abcdefghijk中\ue000\r\n😀e\u0301\ue001\r\nmore\x1b[1;1H`)
+    const check = () => {
+      const buf = terminal.buffer.active
+      const { hits } = captureIipSlots(buf, images, start.isDisposed ? 0 : start.line)
+      for (const { slot } of images) {
+        const expected = findIipSlot(cellAlignedLines(buf), slot)
+        expect(expected).not.toBeNull()
+        expect(hits.get(slot)).toEqual(expected)
+      }
+    }
+    check()
+    terminal.resize(8, 4)
+    check()
+    start.dispose()
+    await write('\x1b[?1049h\x1b[2;1H中\ue001')
+    const alt = captureIipSlots(terminal.buffer.active, images)
+    expect(alt.hits.has('\ue000')).toBe(false)
+    expect(alt.hits.get('\ue001')).toEqual({ row: 1, col: 2 })
+    await write('\x1b[?1049l')
+    check()
+  })
+
+  it('does not revive an unrelated glyph from history when an image is overwritten', async () => {
+    await write('\ue000\r\n' + 'row\r\n'.repeat(7))
+    const buf = terminal.buffer.active
+    const start = terminal.registerMarker(-buf.cursorY)
+    await write('\ue000\r\x1b[2K')
+    const { hits, cursorAbs } = captureIipSlots(buf, [{ slot: '\ue000' }], start.line)
+    expect(hits.size).toBe(0)
+    expect(cursorAbs).toBe(buf.baseY + buf.cursorY)
+    start.dispose()
   })
 
   it('recognizes a cwd OSC split across writes including the terminator', async () => {

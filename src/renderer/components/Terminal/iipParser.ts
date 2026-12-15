@@ -175,21 +175,50 @@ function cellUnit(chars: string): string {
   return chars.trim() === '' ? ' ' : '?'
 }
 
-export function cellAlignedLines(buffer: IipCellBuffer): string[] {
-  const lines: string[] = []
-  for (let i = 0; i < buffer.length; i++) {
-    const line = buffer.getLine(i)
-    if (!line) {
-      lines.push('')
-      continue
-    }
-    let s = ''
-    for (let x = 0; x < line.length; x++) {
-      s += cellUnit(line.getCell(x)?.getChars() ?? '')
-    }
-    lines.push(s)
+function cellAlignedLine(line: IipCellRow | undefined): string {
+  if (!line) return ''
+  let text = ''
+  for (let col = 0; col < line.length; col++) {
+    text += cellUnit(line.getCell(col)?.getChars() ?? '')
   }
-  return lines
+  return text
+}
+
+export function cellAlignedLines(buffer: IipCellBuffer): string[] {
+  return Array.from({ length: buffer.length }, (_, row) => cellAlignedLine(buffer.getLine(row)))
+}
+
+const MAX_IMAGE_ROWS = 200
+
+export function captureIipSlots(
+  buffer: IipCellBuffer & { readonly baseY: number; readonly cursorY: number },
+  images: readonly Pick<IipImage, 'slot'>[],
+  firstRow = 0
+) {
+  const screenTop = buffer.baseY
+  const cursorAbs = screenTop + buffer.cursorY
+  const pending = new Set(images.map(image => image.slot))
+  const hits = new Map<string, { row: number; col: number }>()
+  const lines: Record<number, string> = {}
+  const read = (row: number) => lines[row] ??= cellAlignedLine(buffer.getLine(row))
+  const visit = (row: number) => {
+    const text = read(row)
+    for (let col = 0; col < text.length && pending.size; col++) {
+      const slot = text[col]
+      if (pending.delete(slot)) hits.set(slot, { row, col })
+    }
+  }
+  const end = buffer.length
+  for (let row = cursorAbs; row >= screenTop && pending.size; row--) visit(row)
+  for (let row = cursorAbs + 1; row < end && pending.size; row++) visit(row)
+  for (let row = screenTop - 1; row >= firstRow && pending.size; row--) visit(row)
+  for (const { row } of hits.values()) {
+    const start = Math.max(0, row - MAX_IMAGE_ROWS + 1)
+    for (let i = row - 1; i >= start; i--) {
+      if (read(i).trim()) break
+    }
+  }
+  return { cursorAbs, hits, lines }
 }
 
 
@@ -214,7 +243,7 @@ export function fitIipToCells(
   }
 
   const maxCols = Math.max(1, maxWidthCols)
-  const maxRows = 200
+  const maxRows = MAX_IMAGE_ROWS
   let cols = parseDim(image.header.width, maxCols, cell.widthPx)
   let rows = parseDim(image.header.height, maxRows, cell.heightPx)
 

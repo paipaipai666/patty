@@ -1,4 +1,5 @@
-import type { CellSize } from './iipParser'
+import type { IBuffer, IMarker, Terminal } from '@xterm/xterm'
+import { captureIipSlots, type CellSize } from './iipParser'
 
 
 
@@ -25,6 +26,37 @@ export interface IipOverlayItem {
                                                                          
   slotRow: number
   slotCol: number
+  marker?: IMarker
+  buffer?: IBuffer
+}
+
+export function liveSlotRow(item: IipOverlayItem): number {
+  return item.marker?.line ?? item.slotRow
+}
+
+export function hasLiveSlot(item: IipOverlayItem): boolean {
+  const row = liveSlotRow(item)
+  return row >= 0 && item.buffer?.getLine(row)?.getCell(item.slotCol)?.getChars() === item.slot
+}
+
+export function reflowIipSlots(term: Terminal, items: IipOverlayItem[]): IipOverlayItem[] {
+  const buf = term.buffer.active
+  const moved = items.filter(item => item.buffer === buf && item.fromSlot && !hasLiveSlot(item))
+  if (!moved.length) return items
+  const { hits, lines, cursorAbs } = captureIipSlots(buf, moved)
+  return items.map(item => {
+    const hit = hits.get(item.slot)
+    if (!hit) return item
+    const anchor = resolveAnchor(hit, lines, cursorAbs, item.rows)
+    return {
+      ...item,
+      marker: buf.type === 'normal' ? term.registerMarker(hit.row - cursorAbs) : undefined,
+      bufferY: anchor.topY,
+      col: anchor.col,
+      slotRow: hit.row,
+      slotCol: hit.col
+    }
+  })
 }
 
 export interface Anchor {
@@ -39,7 +71,7 @@ export interface Anchor {
    
 export function resolveAnchor(
   hit: { row: number; col: number } | null,
-  lines: readonly string[],
+  lines: Readonly<Record<number, string>>,
   cursorAbs: number,
   rows: number
 ): Anchor {
@@ -72,10 +104,10 @@ export const FALLBACK_CACHE_LIMIT = 20
 export function commitIipPlacement(
   prev: readonly IipOverlayItem[],
   next: IipOverlayItem,
-  lines: readonly string[]
+  lines: readonly string[] | ((item: IipOverlayItem) => boolean)
 ): IipOverlayItem[] {
-
-  const erased = prev.find((x) => x.key === next.key && !isIipSlotPresent(lines, x))
+  const present = typeof lines === 'function' ? lines : (item: IipOverlayItem) => isIipSlotPresent(lines, item)
+  const erased = prev.find((x) => x.key === next.key && !present(x))
   if (erased) {
     return prev.map((x) => (x.id === erased.id ? { ...next, id: erased.id } : x))
   }
