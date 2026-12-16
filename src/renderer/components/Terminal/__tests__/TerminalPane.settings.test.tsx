@@ -7,10 +7,18 @@ type SelectionPoint = [number, number] | undefined
 type DrawSelection = (start: SelectionPoint, end: SelectionPoint, column: boolean) => void
 const selectionServices = vi.hoisted(() => [] as Array<{ handleSelectionChanged: ReturnType<typeof vi.fn<DrawSelection>> }>)
 
+const monitors = vi.hoisted(() => [] as Array<{ dispose: ReturnType<typeof vi.fn> }>)
+
 vi.mock('@xterm/xterm', () => {
   class MockTerminal {
-    _core = { _renderService: { handleSelectionChanged: vi.fn<DrawSelection>() } }
-    constructor() { selectionServices.push(this._core._renderService) }
+    _core = {
+      _renderService: { handleSelectionChanged: vi.fn<DrawSelection>() },
+      _coreBrowserService: { _screenDprMonitor: { dispose: vi.fn() } }
+    }
+    constructor() {
+      selectionServices.push(this._core._renderService)
+      monitors.push(this._core._coreBrowserService._screenDprMonitor)
+    }
     options: Record<string, unknown> = {}
     cols = 80
     rows = 24
@@ -90,6 +98,7 @@ const canvasContext = vi.fn().mockImplementation((type: string) => type === 'web
 } : null)
 
 beforeEach(() => {
+  monitors.length = 0
   selectionServices.length = 0
   renderers.length = 0
   canvasContext.mockClear()
@@ -168,6 +177,18 @@ describe('TerminalPane renderer lifetime', () => {
     expect(service.handleSelectionChanged).toBe(draw)
     expect(peer.handleSelectionChanged).toBe(replacement)
   })
+  it('releases only the closing pane’s DPI monitor, including when hidden', () => {
+    const a = render()
+    const b = render()
+    act(() => a.root.render(<TerminalPane session={session} visible={false} />))
+    expect(monitors[0].dispose).not.toHaveBeenCalled()
+    act(() => a.root.unmount())
+    expect(monitors[1].dispose).not.toHaveBeenCalled()
+    act(() => b.root.unmount())
+    expect(monitors[0].dispose).toHaveBeenCalledOnce()
+    expect(monitors[1].dispose).toHaveBeenCalledOnce()
+  })
+
   it('stops blinking on hide, context replacement and unmount without changing settings', () => {
     const { root, container } = render()
     const pane = container.firstElementChild!

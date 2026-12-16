@@ -6,7 +6,6 @@ use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse, M
 use russh::keys::{self, PrivateKeyWithHashAlg, ssh_key};
 use russh::{ChannelMsg, ChannelWriteHalf, MethodKind};
 use serde_json::{json, Value};
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::Shutdown;
@@ -62,31 +61,67 @@ const TRANSPORT_LOST: i64 = -1;
 
 const EOF_GRACE: Duration = Duration::from_secs(2);
 
-static PENDING_INPUT: LazyLock<Mutex<HashMap<String, PendingInput>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 static SESSIONS: LazyLock<RwLock<HashMap<String, Arc<SshSession>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-static PENDING_HOSTKEY: LazyLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 struct AuthAnswer {
     secret: String,
     remember: bool,
 }
 
-static PENDING_AUTH: LazyLock<Mutex<HashMap<String, oneshot::Sender<Option<AuthAnswer>>>>> =
+type ConnectionGate = Arc<tokio::sync::Semaphore>;
+
+#[derive(Default)]
+struct Handshake {
+    abort: Option<AbortHandle>,
+    hostkey: Option<oneshot::Sender<bool>>,
+    auth: Option<oneshot::Sender<Option<AuthAnswer>>>,
+    input: PendingInput,
+}
+
+struct PendingConnection {
+    gate: ConnectionGate,
+    callers: usize,
+    handshake: Handshake,
+}
+
+static CREATING: LazyLock<Mutex<HashMap<String, PendingConnection>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+struct ConnectionClaim<'a> {
+    id: &'a str,
+    gate: ConnectionGate,
+    owner: Option<tokio::sync::OwnedSemaphorePermit>,
+}
 
-static CREATING: LazyLock<Mutex<HashMap<String, AbortHandle>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+impl<'a> ConnectionClaim<'a> {
+    fn new(id: &'a str) -> Self {
+        let mut creating = CREATING.lock().unwrap();
+        let pending = creating.entry(id.to_owned()).or_insert_with(|| PendingConnection {
+            gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            callers: 0,
+            handshake: Handshake::default(),
+        });
+        pending.callers += 1;
+        Self { id, gate: pending.gate.clone(), owner: None }
+    }
 
-static KILL_EPOCH: LazyLock<Mutex<HashMap<String, u64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+    fn current<'m>(&self, map: &'m mut HashMap<String, PendingConnection>) -> Option<&'m mut PendingConnection> {
+        map.get_mut(self.id).filter(|entry| Arc::ptr_eq(&entry.gate, &self.gate))
+    }
+}
 
-fn kill_epoch(id: &str) -> u64 {
-    KILL_EPOCH.lock().unwrap().get(id).copied().unwrap_or(0)
+impl Drop for ConnectionClaim<'_> {
+    fn drop(&mut self) {
+        let mut creating = CREATING.lock().unwrap();
+        let Some(entry) = self.current(&mut creating) else { return };
+        entry.callers -= 1;
+        if entry.callers == 0 {
+            creating.remove(self.id);
+        } else if self.owner.is_some() {
+            entry.handshake = Handshake::default();
+        }
+    }
 }
 
 
@@ -123,6 +158,7 @@ pub struct PattyHandler {
     host: String,
     port: u16,
     host_key: watch::Sender<HostKeyCheck>,
+    gate: ConnectionGate,
 }
 
 
@@ -186,7 +222,14 @@ impl client::Handler for PattyHandler {
 
 
         let (tx, rx) = oneshot::channel::<bool>();
-        PENDING_HOSTKEY.lock().unwrap().insert(self.id.clone(), tx);
+        {
+            let mut creating = CREATING.lock().unwrap();
+            let Some(entry) = creating.get_mut(&self.id) else { return Ok(false) };
+            if !Arc::ptr_eq(&entry.gate, &self.gate) || self.host_key.is_closed() {
+                return Ok(false);
+            }
+            entry.handshake.hostkey = Some(tx);
+        }
         self.host_key.send_replace(HostKeyCheck::AwaitingApproval);
         let fingerprint = key.fingerprint(keys::HashAlg::Sha256).to_string();
         emit(
@@ -200,7 +243,6 @@ impl client::Handler for PattyHandler {
             }]),
         );
         let trust = rx.await.unwrap_or(false);
-        PENDING_HOSTKEY.lock().unwrap().remove(&self.id);
         if trust {
             let _guard = KNOWN_HOSTS_LOCK.lock().unwrap();
 
@@ -228,25 +270,25 @@ impl client::Handler for PattyHandler {
 
 
 pub fn hostkey_respond(id: &str, trust: bool) {
-    if let Some(tx) = PENDING_HOSTKEY.lock().unwrap().remove(id) {
+    let sender = CREATING.lock().unwrap().get_mut(id).and_then(|p| p.handshake.hostkey.take());
+    if let Some(tx) = sender {
         let _ = tx.send(trust);
     }
 }
 
 pub fn auth_respond(id: &str, secret: Option<String>, remember: bool) {
-    if let Some(tx) = PENDING_AUTH.lock().unwrap().remove(id) {
+    let sender = CREATING.lock().unwrap().get_mut(id).and_then(|p| p.handshake.auth.take());
+    if let Some(tx) = sender {
         let _ = tx.send(secret.map(|secret| AuthAnswer { secret, remember }));
     }
 }
 
 
-async fn prompt_secret(app: &Option<AppHandle>, id: &str, info: Value) -> Option<AuthAnswer> {
+async fn prompt_secret(app: &Option<AppHandle>, claim: &ConnectionClaim<'_>, info: Value) -> Option<AuthAnswer> {
     let (tx, rx) = oneshot::channel();
-    PENDING_AUTH.lock().unwrap().insert(id.to_string(), tx);
-    emit(app, "ssh:auth", json!([id, info]));
-    let answer = rx.await.unwrap_or(None);
-    PENDING_AUTH.lock().unwrap().remove(id);
-    answer
+    claim.current(&mut CREATING.lock().unwrap())?.handshake.auth = Some(tx);
+    emit(app, "ssh:auth", json!([claim.id, info]));
+    rx.await.unwrap_or(None)
 }
 
 async fn ssh_request<T>(
@@ -260,7 +302,7 @@ async fn ssh_request<T>(
 async fn try_publickey(
     handle: &mut Handle<PattyHandler>,
     app: &Option<AppHandle>,
-    id: &str,
+    claim: &ConnectionClaim<'_>,
     user: &str,
     path: &str,
 ) -> Result<bool, String> {
@@ -271,7 +313,7 @@ async fn try_publickey(
             Err(keys::Error::KeyIsEncrypted) => {
                 let answer = prompt_secret(
                     app,
-                    id,
+                    claim,
                     json!({
                         "kind": "passphrase",
                         "prompt": format!("Enter passphrase for key {path}:"),
@@ -380,18 +422,19 @@ async fn try_password(
 async fn authenticate(
     handle: &mut Handle<PattyHandler>,
     app: &Option<AppHandle>,
-    id: &str,
+    claim: &ConnectionClaim<'_>,
     target: &SshTarget,
     user: &str,
     credential_key: &str,
 ) -> Result<(), String> {
+    let id = claim.id;
     if let Some(idf) = target
         .identity_file
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if try_publickey(handle, app, id, user, idf).await? {
+        if try_publickey(handle, app, claim, user, idf).await? {
             return Ok(());
         }
     }
@@ -412,7 +455,7 @@ async fn authenticate(
         let prompt = format!("{user}@{}'s password:", target.host);
         let Some(AuthAnswer { secret, remember }) = prompt_secret(
             app,
-            id,
+            claim,
             json!({ "kind": "password", "prompt": prompt, "attempt": attempt }),
         )
         .await
@@ -456,13 +499,8 @@ pub fn write(id: &str, data: &str) {
         let _ = session.tx.send(WriterMsg::Data(bytes));
         return;
     }
-    if CREATING.lock().unwrap().contains_key(id) {
-        PENDING_INPUT
-            .lock()
-            .unwrap()
-            .entry(id.to_string())
-            .or_default()
-            .push(bytes);
+    if let Some(entry) = CREATING.lock().unwrap().get_mut(id) {
+        entry.handshake.input.push(bytes);
     }
 }
 
@@ -472,13 +510,8 @@ pub fn resize(id: &str, cols: u16, rows: u16) {
         let _ = session.tx.send(WriterMsg::Resize(cols as u32, rows as u32));
         return;
     }
-    if CREATING.lock().unwrap().contains_key(id) {
-        PENDING_INPUT
-            .lock()
-            .unwrap()
-            .entry(id.to_string())
-            .or_default()
-            .resize = Some((cols, rows));
+    if let Some(entry) = CREATING.lock().unwrap().get_mut(id) {
+        entry.handshake.input.resize = Some((cols, rows));
     }
 }
 
@@ -506,15 +539,18 @@ async fn run_writer(session: Arc<SshSession>, mut rx: UnboundedReceiver<WriterMs
 }
 
 pub fn kill(id: &str) {
-    crate::program_state::forget(id);
-    *KILL_EPOCH.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
-    if let Some(abort) = CREATING.lock().unwrap().remove(id) {
-        abort.abort();
+    let (victim, pending) = {
+        let mut sessions = SESSIONS.write().unwrap();
+        crate::program_state::forget(id);
+        let pending = CREATING.lock().unwrap().remove(id);
+        (sessions.remove(id), pending)
+    };
+    if let Some(pending) = pending {
+        pending.gate.close();
+        if let Some(abort) = pending.handshake.abort {
+            abort.abort();
+        }
     }
-    let victim = SESSIONS.write().unwrap().remove(id);
-    PENDING_AUTH.lock().unwrap().remove(id);
-    PENDING_HOSTKEY.lock().unwrap().remove(id);
-    PENDING_INPUT.lock().unwrap().remove(id);
     if let Some(session) = victim {
         if let Some(task) = session.metrics_task.lock().unwrap().take() {
             task.abort();
@@ -524,10 +560,12 @@ pub fn kill(id: &str) {
 }
 
 
-fn fail(app: &Option<AppHandle>, id: &str, stage: &str, error: String) -> Value {
+fn fail(app: &Option<AppHandle>, claim: &ConnectionClaim<'_>, stage: &str, error: String) -> Value {
+    if claim.current(&mut CREATING.lock().unwrap()).is_none() {
+        return cancelled();
+    }
+    let id = claim.id;
     eprintln!("[ssh] {stage} failed for {id}: {error}");
-    PENDING_AUTH.lock().unwrap().remove(id);
-    PENDING_HOSTKEY.lock().unwrap().remove(id);
     let message = format!("{stage}: {error}");
     emit(app, &format!("pty:data:{id}"), format!("Connection failed: {message}\r\n"));
     json!({ "pid": 0, "success": false, "error": message })
@@ -545,50 +583,30 @@ pub async fn create(
     rows: u16,
 ) -> Value {
 
-    let epoch = kill_epoch(id);
-    let abort_registration = loop {
-        let claim = {
-            let mut creating = CREATING.lock().unwrap();
-            if kill_epoch(id) != epoch {
-                return json!({ "pid": 0, "success": false, "error": "cancelled" });
-            }
-            match creating.entry(id.to_string()) {
-                Entry::Occupied(_) => None,
-                Entry::Vacant(slot) => {
-                    let (handle, registration) = AbortHandle::new_pair();
-                    slot.insert(handle);
-                    Some(registration)
-                }
-            }
-        };
-        let Some(claim) = claim else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        };
-        if !exists(id) {
-            break claim;
+    let mut claim = ConnectionClaim::new(id);
+    let Ok(permit) = claim.gate.clone().acquire_owned().await else { return cancelled() };
+    claim.owner = Some(permit);
+    let (abort, registration) = AbortHandle::new_pair();
+    {
+        let sessions = SESSIONS.read().unwrap();
+        let mut creating = CREATING.lock().unwrap();
+        let Some(entry) = claim.current(&mut creating) else { return cancelled() };
+        if let Some(session) = sessions.get(id) {
+            let _ = session.tx.send(WriterMsg::Resize(cols as u32, rows as u32));
+            return create_success();
         }
-        release_claim(id, epoch);
-        resize(id, cols, rows);
-        return create_success();
-    };
-
-    let result = Abortable::new(create_inner(app, id, target, cols, rows, epoch), abort_registration).await;
-    release_claim(id, epoch);
-    match result {
-        Ok(value) => value,
-
-        Err(_) => json!({ "pid": 0, "success": false, "error": "cancelled" }),
+        entry.handshake.abort = Some(abort);
     }
+    let opening = create_inner(app, &claim, target, cols, rows);
+    let result = Abortable::new(opening, registration).await;
+    if claim.current(&mut CREATING.lock().unwrap()).is_none() {
+        return cancelled();
+    }
+    result.unwrap_or_else(|_| cancelled())
 }
 
-fn release_claim(id: &str, claim_epoch: u64) {
-    let mut creating = CREATING.lock().unwrap();
-    if kill_epoch(id) != claim_epoch {
-        return;
-    }
-    creating.remove(id);
-    PENDING_INPUT.lock().unwrap().remove(id);
+fn cancelled() -> Value {
+    json!({ "pid": 0, "success": false, "error": "cancelled" })
 }
 
 fn transient_connect_error(error: &russh::Error) -> bool {
@@ -635,7 +653,7 @@ async fn handshake(
 
 async fn connect_transport(
     app: &Option<AppHandle>,
-    id: &str,
+    claim: &ConnectionClaim<'_>,
     host: &str,
     port: u16,
     handshake_timeout: Duration,
@@ -650,7 +668,8 @@ async fn connect_transport(
     for attempt in 0..CONNECTION_ATTEMPTS {
         let (host_key, mut status) = watch::channel(HostKeyCheck::Pending);
         let handler = PattyHandler {
-            id: id.to_string(),
+            id: claim.id.to_owned(),
+            gate: claim.gate.clone(),
             app: app.clone(),
             host: host.to_string(),
             port,
@@ -695,13 +714,12 @@ async fn connect_transport(
 
 async fn create_inner(
     app: Option<AppHandle>,
-    id: &str,
+    claim: &ConnectionClaim<'_>,
     target: SshTarget,
     cols: u16,
     rows: u16,
-    epoch: u64,
 ) -> Value {
-
+    let id = claim.id;
     let host = target.host.clone();
     let port = target.port.unwrap_or(22);
     let user = target
@@ -713,18 +731,18 @@ async fn create_inner(
         .unwrap_or_else(|| "root".into());
 
     let (mut handle, fingerprint) = match connect_transport(
-        &app, id, &host, port, CONNECTION_TIMEOUT, CONNECTION_RETRY_DELAY,
+        &app, claim, &host, port, CONNECTION_TIMEOUT, CONNECTION_RETRY_DELAY,
     ).await {
         Ok(connected) => connected,
-        Err(e) => return fail(&app, id, "connect", e.to_string()),
+        Err(e) => return fail(&app, claim, "connect", e.to_string()),
     };
 
     let credential_key = ssh_passwords::key(&host, port, &user, &fingerprint);
-    if let Err(e) = authenticate(&mut handle, &app, id, &target, &user, &credential_key).await {
+    if let Err(e) = authenticate(&mut handle, &app, claim, &target, &user, &credential_key).await {
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await;
-        return fail(&app, id, "auth", e);
+        return fail(&app, claim, "auth", e);
     }
 
 
@@ -732,7 +750,7 @@ async fn create_inner(
         Ok(c) => c,
         Err(e) => {
             let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "").await;
-            return fail(&app, id, "channel", e.to_string());
+            return fail(&app, claim, "channel", e.to_string());
         }
     };
     if let Err(e) = channel
@@ -741,19 +759,21 @@ async fn create_inner(
     {
         drop(channel);
         let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "").await;
-        return fail(&app, id, "channel", e.to_string());
+        return fail(&app, claim, "channel", e.to_string());
     }
     if let Err(e) = channel.request_shell(false).await {
         drop(channel);
         let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "").await;
-        return fail(&app, id, "channel", e.to_string());
+        return fail(&app, claim, "channel", e.to_string());
     }
     let (mut read_half, write_half) = channel.split();
 
     let mut map = SESSIONS.write().unwrap();
-    if kill_epoch(id) != epoch {
-        return json!({ "pid": 0, "success": false, "error": "cancelled" });
-    }
+    let pending = {
+        let mut creating = CREATING.lock().unwrap();
+        let Some(entry) = claim.current(&mut creating) else { return cancelled() };
+        std::mem::take(&mut entry.handshake.input)
+    };
     let (tx, rx) = mpsc::unbounded_channel();
     let session = Arc::new(SshSession {
         writer: write_half,
@@ -765,20 +785,17 @@ async fn create_inner(
     tauri::async_runtime::spawn(run_writer(session.clone(), rx));
 
     map.insert(id.to_string(), session.clone());
-    if let Some(pending) = PENDING_INPUT.lock().unwrap().remove(id) {
-        for chunk in pending.chunks {
-            let _ = session.tx.send(WriterMsg::Data(chunk));
-        }
-        if let Some((cols, rows)) = pending.resize {
-            let _ = session.tx.send(WriterMsg::Resize(cols as u32, rows as u32));
-        }
+    for chunk in pending.chunks {
+        let _ = session.tx.send(WriterMsg::Data(chunk));
+    }
+    if let Some((cols, rows)) = pending.resize {
+        let _ = session.tx.send(WriterMsg::Resize(cols as u32, rows as u32));
     }
     drop(map);
 
     let loop_id = id.to_string();
     let loop_app = app.clone();
     let loop_session = session.clone();
-    let loop_epoch = epoch;
     tauri::async_runtime::spawn(async move {
         let mut carry: Vec<u8> = Vec::new();
         let mut exit_status = None;
@@ -834,10 +851,6 @@ async fn create_inner(
             emit(&loop_app, &format!("pty:exit:{loop_id}"), exit_status.unwrap_or_else(|| {
                 if eof_deadline.is_some() { 0 } else { TRANSPORT_LOST }
             }));
-        }
-        let mut epochs = KILL_EPOCH.lock().unwrap();
-        if epochs.get(&loop_id) == Some(&loop_epoch) {
-            epochs.remove(&loop_id);
         }
     });
 
@@ -1333,7 +1346,8 @@ mod tests {
                 accepted.send(()).unwrap();
             }
         });
-        let result = connect_transport(&None, "stalled", "127.0.0.1", port,
+        let claim = ConnectionClaim::new("stalled");
+        let result = connect_transport(&None, &claim, "127.0.0.1", port,
             Duration::from_millis(100), Duration::from_millis(50)).await;
         assert!(matches!(result, Err(russh::Error::ConnectionTimeout)));
         tokio::time::timeout(Duration::from_secs(3), accepts)
@@ -1454,11 +1468,41 @@ mod tests {
         wait_event("ssh:hostkey").await;
         crate::write_pty(&env.id, "echo queued\r");
         assert_eq!(crate::kill_pty(&env.id)["success"], true);
-        assert!(!is_creating(&env.id));
-        assert!(!PENDING_HOSTKEY.lock().unwrap().contains_key(&env.id));
-        assert!(!PENDING_INPUT.lock().unwrap().contains_key(&env.id));
+        assert!(!CREATING.lock().unwrap().contains_key(&env.id));
         let result = tokio::time::timeout(Duration::from_secs(2), opening).await.unwrap().unwrap();
         assert_eq!(result["error"], "cancelled");
+        assert!(!exists(&env.id));
+    }
+
+    #[tokio::test]
+    async fn cancelled_handshakes_release_all_per_id_state() {
+        let env = setup("cancel-state").await;
+        for suffix in ["same", "same", "other", "last"] {
+            TEST_EVENTS.lock().unwrap().clear();
+            let id = format!("{}-{suffix}", env.id);
+            let key = id.clone();
+            let target = env.target();
+            let opening = tokio::spawn(async move { create(None, &key, target, 80, 24).await });
+            wait_event("ssh:hostkey").await;
+            write(&id, "queued\r");
+            kill(&id);
+            assert_eq!(opening.await.unwrap()["error"], "cancelled");
+            assert!(!CREATING.lock().unwrap().contains_key(&id), "cancelled ID retained");
+            assert!(!exists(&id));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_creation_releases_the_claim_and_pending_input() {
+        let env = setup("drop-creation").await;
+        let id = env.id.clone();
+        let target = env.target();
+        let opening = tokio::spawn(async move { create(None, &id, target, 80, 24).await });
+        wait_event("ssh:hostkey").await;
+        write(&env.id, "queued\r");
+        opening.abort();
+        assert!(opening.await.unwrap_err().is_cancelled());
+        assert!(!CREATING.lock().unwrap().contains_key(&env.id));
         assert!(!exists(&env.id));
     }
 
@@ -1476,6 +1520,67 @@ mod tests {
         assert_eq!(opening.await.unwrap()["error"], "cancelled");
         let result = tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap();
         assert_eq!(result["error"], "cancelled");
+        assert!(!is_creating(&env.id));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_waiter_preserves_auth_and_kill_releases_it() {
+        let env = setup("drop-waiter").await;
+        let id = env.id.clone();
+        let target = env.target();
+        let opening = tokio::spawn(async move { create(None, &id, target, 80, 24).await });
+        wait_event("ssh:hostkey").await;
+        hostkey_respond(&env.id, true);
+        wait_event("ssh:auth").await;
+        write(&env.id, "pending\r");
+        resize(&env.id, 116, 42);
+        {
+            let waiting = create(None, &env.id, env.target(), 120, 40);
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+        }
+        {
+            let creating = CREATING.lock().unwrap();
+            let entry = &creating[&env.id];
+            assert_eq!(entry.callers, 1);
+            assert!(entry.handshake.auth.is_some());
+            assert_eq!(entry.handshake.input.total, "pending\r".len());
+            assert_eq!(entry.handshake.input.resize, Some((116, 42)));
+        }
+        kill(&env.id);
+        assert_eq!(opening.await.unwrap()["error"], "cancelled");
+        assert!(!owns(&env.id));
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiters_do_not_depend_on_old_owner_or_touch_replacement() {
+        let env = setup("cancel-replace").await;
+        let first = create(None, &env.id, env.target(), 80, 24);
+        let waiting = create(None, &env.id, env.target(), 120, 40);
+        tokio::pin!(first, waiting);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        kill(&env.id);
+
+        let id = env.id.clone();
+        let target = env.target();
+        let replacement = tokio::spawn(async move { create(None, &id, target, 80, 24).await });
+        wait_event("ssh:hostkey").await;
+        write(&env.id, "replacement\r");
+        let result = tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap();
+        assert_eq!(result["error"], "cancelled");
+        assert_eq!(first.await["error"], "cancelled");
+        {
+            let creating = CREATING.lock().unwrap();
+            let entry = &creating[&env.id];
+            assert_eq!(entry.callers, 1);
+            assert_eq!(entry.handshake.input.total, "replacement\r".len());
+            assert!(entry.handshake.hostkey.is_some());
+        }
+        hostkey_respond(&env.id, true);
+        wait_event("ssh:auth").await;
+        auth_respond(&env.id, Some("secret".into()), false);
+        assert_eq!(replacement.await.unwrap()["success"], true);
         assert!(!is_creating(&env.id));
     }
 

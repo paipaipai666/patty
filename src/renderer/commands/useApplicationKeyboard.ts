@@ -34,28 +34,29 @@ export function restoreWorkbenchFocus(origin: Element | null) {
 }
 
 export function useCommandExecution() {
-  const [request, setRequest] = useState<{ focus: CommandFocus; origin: Element | null } | null>(null)
+  const [request, setRequest] = useState<{ focus: CommandFocus; origin?: WeakRef<Element> } | null>(null)
   useEffect(() => {
     if (!request || request.focus === 'dialog' || document.querySelector('[aria-modal="true"]')) return
     if (request.focus === 'previous') {
-      restoreWorkbenchFocus(request.origin)
+      restoreWorkbenchFocus(request.origin?.deref() ?? null)
     } else {
       focusActiveTerminal()
     }
   }, [request])
   return useCallback(async (command: AppCommand, origin: Element | null = document.activeElement) => {
     if (command.disabledReason?.()) return
+    let focus: CommandFocus
     try {
-      const focus = await command.run(origin)
+      focus = await command.run(origin)
       if (focus === 'terminal') {
         const id = useSessionStore.getState().activeSessionId
         if (id) useWorkspaceStore.getState().ensureVisible(id)
       }
-      setRequest({ focus, origin })
     } catch {
       toast(`Could not ${command.label.toLowerCase()}. Try again.`)
-      setRequest({ focus: 'previous', origin })
+      focus = 'previous'
     }
+    setRequest({ focus, origin: focus === 'previous' && origin ? new WeakRef(origin) : undefined })
   }, [])
 }
 

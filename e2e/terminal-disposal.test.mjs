@@ -13,7 +13,7 @@ const state = {
   }))
 }
 
-async function check(cursorBlink) {
+async function check(cursorBlink, keyboard = false) {
   const app = await launchApp({ state, settings: {
     defaultShell: 'cmd', cursorBlink, desktopNotifications: false,
     notifications: { claudeCode: false, openCode: false, codex: false, ohMyPi: false, qwenCode: false, copilotCli: false }
@@ -34,8 +34,27 @@ async function check(cursorBlink) {
       return window.terminalRoots.length
     })()`)
     assert.equal(tracked, ids.length)
+    const resizeListeners = async () => {
+      const { result, exceptionDetails } = await cdp.send('Runtime.evaluate', {
+        expression: 'getEventListeners(window).resize?.length ?? 0',
+        includeCommandLineAPI: true, returnByValue: true
+      })
+      assert.equal(exceptionDetails, undefined)
+      return result.value
+    }
+    const before = await resizeListeners()
     for (const id of [...ids].reverse()) {
-      await cdp.evaluate(`document.querySelector('[data-tree-id="session:${id}"] [aria-label^="Close "]').click()`)
+      const item = `document.querySelector('[data-tree-id="session:${id}"]')`
+      if (keyboard) {
+        await cdp.evaluate(`${item}.click()`)
+        const input = `document.querySelector('[data-pane-id="pane-${id}"] .xterm-helper-textarea')`
+        await cdp.waitFor(`${input}?.getClientRects().length`)
+        await cdp.evaluate(`${input}.focus()`)
+        await cdp.waitFor(`document.activeElement === ${input}`)
+        await cdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', ctrlKey: true, bubbles: true, cancelable: true }))`)
+      } else {
+        await cdp.evaluate(`${item}.querySelector('[aria-label^="Close "]').click()`)
+      }
       await cdp.waitFor(`!document.querySelector('[data-tree-id="session:${id}"]')`)
     }
     await cdp.waitFor(`!document.querySelector('.xterm')`)
@@ -45,8 +64,10 @@ async function check(cursorBlink) {
       await sleep(100)
     }
     const retained = await cdp.evaluate('window.terminalRoots.filter(ref => ref.deref()).length')
-    console.log(JSON.stringify({ cursorBlink, tracked, retained }))
+    const removed = before - await resizeListeners()
+    console.log(JSON.stringify({ cursorBlink, keyboard, tracked, retained, removed }))
     assert.equal(retained, 0, 'Closed xterm elements are still reachable')
+    assert.ok(removed >= tracked, 'Closed terminals left their window resize listeners attached')
   } finally {
     await cdp.evaluate('window.terminalAPI.windowClose()').catch(() => {})
     await sleep(1800)
@@ -54,4 +75,5 @@ async function check(cursorBlink) {
   }
 }
 
+await check(true, true)
 for (const cursorBlink of [true, false]) await check(cursorBlink)

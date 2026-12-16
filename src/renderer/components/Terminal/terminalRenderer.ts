@@ -4,6 +4,17 @@ import { CanvasAddon } from '@xterm/addon-canvas'
 import { startWebglAtlasGuard } from './webglAtlasGuard'
 
 type WebglInternals = { _renderer?: { _cursorBlinkStateManager?: { dispose?(): void } } }
+type BrowserInternals = { _coreBrowserService?: { _screenDprMonitor?: { dispose?(): void } } }
+
+function releaseDprMonitor(term: Terminal) {
+  try {
+    const core = (term as unknown as { _core?: BrowserInternals })._core
+    core?._coreBrowserService?._screenDprMonitor?.dispose?.()
+  } catch (error) {
+    console.warn('Could not dispose of the terminal DPI monitor', error)
+  }
+}
+
 type SelectionPoint = [number, number] | undefined
 type SelectionChange = [start: SelectionPoint, end: SelectionPoint, columnSelectMode: boolean]
 type SelectionRenderer = { handleSelectionChanged(...selection: SelectionChange): void }
@@ -154,6 +165,7 @@ export function createTerminalRenderer(term: Terminal, container: HTMLElement) {
         restoreCanvas?.()
         restoreCanvas = undefined
       }
+      releaseDprMonitor(term)
       releaseWebgl()
       canvas?.dispose()
       canvas = undefined

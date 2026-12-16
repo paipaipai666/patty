@@ -12,13 +12,14 @@ vi.mock('../../store/dirtyScheduler', () => ({ markDirty: vi.fn() }))
 let root: ReturnType<typeof createRoot>
 let container: HTMLDivElement
 const created = vi.fn()
+const toggleSidebar = vi.fn<() => void>()
 
 function Harness({ blocked = false, shortcut = 'Ctrl+T', unavailable = false }: { blocked?: boolean; shortcut?: string; unavailable?: boolean }) {
   const execute = useCommandExecution()
   const commands = createShortcutCommands({ ...DEFAULT_SETTINGS.shortcuts, newTerminal: shortcut }, {
     commandPalette: () => {},
     newTerminal: created, closeTerminal: () => {}, nextTab: () => useSessionStore.getState().navigateNext(),
-    prevTab: () => useSessionStore.getState().navigatePrev(), toggleSidebar: () => {}, settings: () => {},
+    prevTab: () => useSessionStore.getState().navigatePrev(), toggleSidebar, settings: () => {},
     splitHorizontal: () => {}, splitVertical: () => {}, closePane: () => {}
   })
   if (unavailable) commands[0].disabledReason = () => 'Navigation unavailable'
@@ -29,6 +30,7 @@ function Harness({ blocked = false, shortcut = 'Ctrl+T', unavailable = false }: 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   created.mockClear()
+  toggleSidebar.mockReset()
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
@@ -132,6 +134,19 @@ describe('application keyboard', () => {
     expect((await press('t')).defaultPrevented).toBe(false)
     expect(terminal).toHaveBeenCalledOnce()
     expect(created).not.toHaveBeenCalled()
+  })
+
+  it('restores a live shortcut origin and falls back to the active pane after removal', async () => {
+    const trigger = document.createElement('button')
+    container.appendChild(trigger)
+    trigger.focus()
+    toggleSidebar.mockImplementationOnce(() => trigger.blur())
+    await press('b')
+    expect(toggleSidebar).toHaveBeenCalledOnce()
+    expect(document.activeElement).toBe(trigger)
+    toggleSidebar.mockImplementationOnce(() => trigger.remove())
+    await press('b')
+    expect(document.activeElement).toBe(element('[data-pane-id="pane-a"] textarea'))
   })
 
   it('focuses the new-terminal action when the last layout pane is gone', () => {
