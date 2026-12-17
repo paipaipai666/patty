@@ -190,6 +190,8 @@ beforeEach(() => {
     metricsSetSampling: vi.fn(),
     kill: vi.fn(),
     stateLoad: vi.fn().mockResolvedValue(null),
+    onDirectoryRequest: vi.fn(() => ({ ready: Promise.resolve(), unsubscribe: vi.fn() })),
+    takeDirectoryRequests: vi.fn().mockResolvedValue([]),
     selectDirectory: vi.fn().mockResolvedValue({ canceled: true })
   }
   ;(window as any).terminalAPI = terminalAPI
@@ -257,6 +259,36 @@ describe('App', () => {
   it('calls loadState on mount', () => {
     render()
     expect(hoisted.mockLoadState).toHaveBeenCalled()
+  })
+
+  it('opens queued Explorer folders only after restoring the workspace and loading settings', async () => {
+    const cwd = 'D:\\项目 & tools\\a b'
+    const take = vi.fn().mockResolvedValueOnce([cwd]).mockResolvedValueOnce([null, cwd, cwd])
+    let signal!: () => void
+    terminalAPI.onDirectoryRequest = (callback: () => void) => {
+      signal = callback
+      return { ready: Promise.resolve(), unsubscribe: vi.fn() }
+    }
+    terminalAPI.takeDirectoryRequests = take
+    hoisted.mockLoadState.mockResolvedValueOnce({ workspaces: [], activeWorkspaceId: null })
+    hoisted.settingsState.loaded = false
+    const { root } = render()
+    await act(async () => {})
+    expect(hoisted.mockLoadFromPersisted).toHaveBeenCalledOnce()
+    expect(take).not.toHaveBeenCalled()
+    hoisted.settingsState.loaded = true
+    await act(async () => root.render(<App />))
+    expect(hoisted.mockAddSession).toHaveBeenCalledExactlyOnceWith({ cwd, shell: 'powershell' })
+    hoisted.settingsState.settings.defaultShell = 'cmd'
+    try {
+      await act(async () => signal())
+      expect(hoisted.mockAddSession).toHaveBeenCalledTimes(3)
+      expect(hoisted.mockAddSession).toHaveBeenLastCalledWith({ cwd, shell: 'cmd' })
+      expect(hoisted.mockCreateWorkspace).toHaveBeenCalledTimes(3)
+      expect(hoisted.mockRemoveSession).not.toHaveBeenCalled()
+    } finally {
+      hoisted.settingsState.settings.defaultShell = 'powershell'
+    }
   })
 
   it('handleNewTerminal creates session and workspace via Ctrl+T', () => {

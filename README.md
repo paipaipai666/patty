@@ -50,6 +50,10 @@ Patty requires Windows and Microsoft Edge WebView2. PowerShell 7, Git Bash, WSL,
 
 ## Use sessions and workspaces
 
+In File Explorer, right-click a folder or the empty space inside it and choose **在 Patty 中打开** (Open in Patty). On Windows 11, choose **Show more options** first. Each click opens a new terminal in that folder using your default shell. The installer adds this menu for the current user and removes it on uninstall.
+
+You can also run `patty.exe --open-dir "D:\My Project"` with an absolute folder path.
+
 1. Click **New terminal** in the sidebar to open the default shell. Use its dropdown to choose a folder, create a collection, or open an SSH profile. Change the default shell under **Settings → Terminal**.
 2. Use `Ctrl+Shift+D` to split right or `Ctrl+Shift+E` to split below. The same actions are in unified search and the terminal context menu. Drag the divider to resize the panes.
 3. Select a session in the sidebar to focus it and return to its saved workspace layout. Drag sidebar sessions into panes to rearrange the layout.
@@ -222,6 +226,7 @@ npm run test:e2e:isolation
 npm run test:e2e
 npm run test:e2e:graphite
 npm run test:e2e:sessions
+npm run test:e2e:explorer
 New-Item -ItemType Directory -Force output/resize | Out-Null
 node e2e/resize.test.mjs . output/resize
 ```

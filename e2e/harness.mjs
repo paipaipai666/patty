@@ -48,7 +48,7 @@ async function freePort() {
 
 
    
-export async function launchApp({ state, settings, connectDebugger = true, benchmarkSessions, prepareAppData } = {}) {
+export async function launchApp({ state, settings, args = [], connectDebugger = true, benchmarkSessions, prepareAppData } = {}) {
   if (connectDebugger && !existsSync(resolve('out/renderer/index.html'))) {
     throw new Error('out/renderer missing — run `npm run build` first')
   }
@@ -66,7 +66,7 @@ export async function launchApp({ state, settings, connectDebugger = true, bench
   console.log(`[harness] exe: ${exe}`)
   console.log(`[harness] isolated APPDATA: ${appData}`)
 
-  const app = spawn(exe, [], {
+  const app = spawn(exe, args, {
     env: {
       ...process.env,
       APPDATA: appData,

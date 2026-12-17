@@ -13,6 +13,7 @@ mod hook_state;
 mod window_material;
 mod pty_output;
 mod output_wake;
+mod open_directory;
 mod desktop_notifications;
 mod command_state;
 mod program_status;
@@ -24,7 +25,8 @@ mod session_history;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::LazyLock;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
+use open_directory::DirectoryRequests;
 
 pub fn parse_hex_color(hex: &str) -> Option<tauri::window::Color> {
     let h = hex.strip_prefix('#')?;
@@ -195,6 +197,13 @@ fn hook_server_status() -> Value {
 fn agent_state_snapshot() -> Value { hooks::agent_snapshot() }
 
 #[tauri::command]
+async fn take_directory_requests(app: tauri::AppHandle) -> Result<Vec<Option<String>>, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<DirectoryRequests>().take())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn select_directory() -> Value {
     let folder = rfd::AsyncFileDialog::new()
         .set_title("Select project directory")
@@ -340,9 +349,15 @@ pub fn run() {
             std::process::exit(1);
         }
     }
+    let directories = DirectoryRequests::default();
+    directories.receive(&std::env::args().collect::<Vec<_>>());
     tauri::Builder::default()
+        .manage(directories)
         .manage(window_material::MaterialCache::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if app.state::<DirectoryRequests>().receive(&args) {
+                let _ = app.emit("desktop:open-directory", ());
+            }
             desktop_notifications::receive_activation(app, args);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -420,6 +435,7 @@ pub fn run() {
             desktop_notifications::dismiss_desktop_notification,
             desktop_notifications::test_desktop_notification,
             desktop_notifications::take_desktop_activation,
+            take_directory_requests,
             select_directory,
             theme_export,
             theme_import,

@@ -147,6 +147,8 @@ export const terminalAPI = {
   testDesktopNotification: (paneId: string | null) => invoke<boolean>('test_desktop_notification', { paneId }),
   onDesktopActivation: (callback: () => void): ListenerHandle => listenHandle(listen('desktop:activation', callback)),
   takeDesktopActivation: async () => parseDesktopActivation(await invoke<unknown>('take_desktop_activation')),
+  onDirectoryRequest: (callback: () => void): ListenerHandle => listenHandle(listen('desktop:open-directory', callback)),
+  takeDirectoryRequests: () => invoke<Array<string | null>>('take_directory_requests'),
   openLocalSession,
 
   createSshSession: (id: string, cols: number, rows: number, ssh: SshTarget) =>

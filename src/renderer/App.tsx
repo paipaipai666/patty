@@ -34,6 +34,7 @@ import { usePaletteCommands } from './commands/usePaletteCommands'
 import { CommandPalette } from './components/CommandPalette/CommandPalette'
 import { useWindowMaterial } from './hooks/useWindowMaterial'
 import { useDesktopNotifications } from './hooks/useDesktopNotifications'
+import { useDirectoryRequests } from './hooks/useDirectoryRequests'
 import { TurnNavigation } from './components/TurnNavigation/TurnNavigation'
 import { createTurnNavigationCommands } from './commands/turnNavigationCommands'
 
@@ -69,6 +70,8 @@ export default function App() {
   const removeCollection = useSessionStore((s) => s.removeCollection)
   const renameCollection = useSessionStore((s) => s.renameCollection)
 
+  const [workspaceReady, setWorkspaceReady] = useState(false)
+  const settingsLoaded = useSettingsStore((s) => s.loaded)
   const settingsInit = useSettingsStore((s) => s.init)
   const defaultShell = useSettingsStore((s) => s.settings.defaultShell)
   const shortcuts = useSettingsStore((s) => s.settings.shortcuts)
@@ -86,7 +89,7 @@ export default function App() {
   const [sessionInfoId, setSessionInfoId] = useState<string | null>(null)
   const closeSessionInfo = useCallback(() => setSessionInfoId(null), [])
   const [commandBarOpen, setCommandBarOpen] = useState(false)
-  const activateNotification = useCallback(() => {
+  const activateWorkbench = useCallback(() => {
     useSettingsStore.getState().closeSettings()
     setCommandPaletteOpen(false)
     setTurnDirectoryOpen(false)
@@ -96,7 +99,7 @@ export default function App() {
     setMetricsOpen(false)
     setSshMonitorOpen(false)
   }, [])
-  useDesktopNotifications(activateNotification)
+  useDesktopNotifications(activateWorkbench)
   useEffect(() => { if (commandBarOpen) document.querySelector<HTMLInputElement>('[aria-label="SSH command input"]')?.focus() }, [commandBarOpen])
 
   const [sshAuthQueue, setSshAuthQueue] = useState<Array<{ id: string; info: SshAuthRequest }>>([])
@@ -181,7 +184,11 @@ export default function App() {
     if (perfEnabled) perfMark('renderer:state-load-start')
     loadState().then((persisted) => {
       if (perfEnabled) perfMark('renderer:state-loaded')
-      if (cancelled || !persisted) return
+      if (cancelled) return
+      if (!persisted) {
+        setWorkspaceReady(true)
+        return
+      }
       const sessions = useSessionStore.getState().sessions
       const knownIds = new Set(sessions.map((s) => s.id))
       if (perfEnabled) perfMark('renderer:normalize-workspaces-start')
@@ -195,6 +202,7 @@ export default function App() {
       if (perfEnabled) perfMark('renderer:load-workspace-start')
       useWorkspaceStore.getState().loadFromPersisted(workspaces, activeWorkspaceId)
       restored = true
+      setWorkspaceReady(true)
       if (perfEnabled) perfMeasure('renderer:load-workspace', 'renderer:load-workspace-start')
       if (perfEnabled) perfMeasure('renderer:state-load', 'renderer:state-load-start')
     })
@@ -299,6 +307,7 @@ export default function App() {
   const paletteCommands = [...usePaletteCommands(shortcutCommands, handleNewTerminalPickFolder), ...workbenchCommands]
   const externalModalOpen = settingsOpen || Boolean(promptOptions || sshAuthQueue.length || sshHostkeyQueue.length)
   const modalOpen = externalModalOpen || sessionInfoId !== null
+  useDirectoryRequests(workspaceReady && settingsLoaded, activateWorkbench, modalOpen)
   useEffect(() => { if (externalModalOpen) setSessionInfoId(null) }, [externalModalOpen])
   useEffect(() => { if (modalOpen) setCommandPaletteOpen(false) }, [modalOpen])
   useEffect(() => { if (modalOpen || commandPaletteOpen) setTurnDirectoryOpen(false) }, [modalOpen, commandPaletteOpen])

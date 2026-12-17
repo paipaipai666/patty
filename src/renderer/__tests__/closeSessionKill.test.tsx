@@ -82,6 +82,8 @@ beforeEach(() => {
       workspaces: [],
       activeWorkspaceId: null
     }),
+    onDirectoryRequest: vi.fn(() => ({ ready: Promise.resolve(), unsubscribe: vi.fn() })),
+    takeDirectoryRequests: vi.fn().mockResolvedValue([]),
     onProgramUpdate: vi.fn(() => ({ ready: Promise.resolve(), unsubscribe: vi.fn() })),
     programStateSnapshot: vi.fn(async () => ({ revision: 0, programs: [] })),
     agentStateSnapshot: vi.fn(async () => ({ revision: 0, agents: [] })),
